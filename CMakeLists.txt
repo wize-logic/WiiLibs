@@ -46,6 +46,7 @@ option(WL_XB_LEAN "xbox/: the lean build (the frame rate alone)" OFF)
 include(cmake/WiiLibs.cmake)
 if(WL_XBOX)
     include(xbox/cmake/XboxGpuPath.cmake)
+    include(xbox/cmake/XboxTitle.cmake)
 endif()
 
 # No unwind tables on the Wii: C there never unwinds (backtraces follow the stack's back chain,
