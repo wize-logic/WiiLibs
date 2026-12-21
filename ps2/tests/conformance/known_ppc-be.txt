@@ -1,0 +1,2 @@
+# Conformance slots known to fail on ppc-be (check_suite.py --expect-fail): the big-endian
+# patches (ps2-be) remove them.
