@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 20:40:40 -0500
+Subject: [PATCH] vurecomp: a JR to a return address of the program continues
+ inside it
+
+A JR or JALR left a compiled program through vu::interpret, so the program at the return address started
+with fresh flag and Q pipelines and no branch VI delay, where the interpreter runs on with them. A return
+address of the program's own BAL or JALR is now a case of its dispatch, entered with the pipelines and
+the delay as they are, and the JR's delay slot counts among its predecessors.
+---
+ recomp/vurecomp.cpp | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index f4fd6e9..692b87f 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -525,6 +525,14 @@ std::string generate(const Program &p, std::string &name) {
+         any_clip = any_clip || ps2::vu::reads_clip(lo, hi);
+         lowers[pc] = l;
+     }
++    // Where a JR or JALR of the program may land inside it: the return addresses of its BAL and JALR. The
++    // jump goes there in the function, so the flag and Q pipelines and the branch VI delay carry over as in
++    // the interpreter; a jump anywhere else leaves through vu::interpret.
++    std::set<std::uint32_t> returns;
++    for (std::uint32_t pc : pcs) {
++        const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4), op = lo >> 25;
++        if (!(hi & 0x80000000u) && (op == 0x21 || op == 0x25) && in.count((pc + 16u) & kMask)) returns.insert((pc + 16u) & kMask);
++    }
+     std::map<std::uint32_t, bool> live_in;
+     const auto successors = [&](std::uint32_t pc) {
+         std::vector<std::int64_t> s{static_cast<std::int64_t>((pc + 8u) & kMask)};
+@@ -534,6 +542,8 @@ std::string generate(const Program &p, std::string &name) {
+             const std::uint32_t phi = word(p.code, prev + 4);
+             if (pl.branch) s.push_back(pl.target);
+             if (pl.jump || (phi & 0x40000000u)) s.push_back(-1);
++            if (pl.jump)
++                for (std::uint32_t at : returns) s.push_back(at);
+         }
+         return s;
+     };
+@@ -580,7 +590,7 @@ std::string generate(const Program &p, std::string &name) {
+         bool hit = false;
+         for (std::uint32_t q : preds[pc]) hit = hit || (def[q] > 0 && ((reads >> def[q]) & 1u));
+         if (!hit) continue;
+-        const bool dynamic = pc == (p.entry & kMask) || targets.count(pc) || !in.count((pc - 8u) & kMask);
++        const bool dynamic = pc == (p.entry & kMask) || targets.count(pc) || returns.count(pc) || !in.count((pc - 8u) & kMask);
+         delay[pc] = dynamic ? 2 : 1;
+         for (std::uint32_t q : preds[pc]) {
+             if (def[q] > 0) keep_bk.insert(q);
+@@ -654,7 +664,13 @@ std::string generate(const Program &p, std::string &name) {
+         const std::uint32_t next = (pc + 8u) & kMask;
+         if (!in.count(next)) o += std::format("    vu::interpret(1, {}u);\n    return;\n", next);
+     }
+-    o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
++    o += "dispatch:\n";
++    if (!returns.empty()) {
++        o += "    switch (jpc) {\n";
++        for (std::uint32_t at : returns) o += std::format("    case {}u: goto {};\n", at, label(at));
++        o += "    default: break;\n    }\n";
++    }
++    o += "    vu::interpret(1, jpc);\n    return;\n}\n\n";
+     if (any_q) {
+         replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
+         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");

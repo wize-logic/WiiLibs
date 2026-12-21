@@ -1,0 +1,561 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 19:15:02 -0500
+Subject: [PATCH] runtime: time per component of the machine through a clock
+ the host gives
+
+The runtime marks where each component's work starts and ends (ps2/parts.hpp):
+the EE's code, VU0 and VU1 microprograms (interpreted or compiled), DMA and
+the VIFs, the GIF, the GS's drawing and its display read-out, the IPU, the
+IOP's interpreter and its high-level libraries, SPU2 mixing and the EE
+kernel. A host that wants the split starts it with a clock; the time between
+two marks goes to the component that ran, nested marks charging each its own
+time. Without a clock a mark is a load and a branch.
+
+host/main.cpp: PS2_PARTS=<n> prints the shares every n vblanks on the
+monotonic clock; PS2_PARTS_CLOCK=marks calls an empty function per component
+instead, so an instruction trace of the run can be split by component.
+---
+ host/main.cpp                 | 70 +++++++++++++++++++++++++++++++++++
+ runtime/include/ps2/parts.hpp | 66 +++++++++++++++++++++++++++++++++
+ runtime/src/dmac.cpp          |  3 ++
+ runtime/src/gs/gif.cpp        |  3 ++
+ runtime/src/gs/gs.cpp         |  5 +++
+ runtime/src/iop/cpu.cpp       |  2 +
+ runtime/src/iop/kernel.cpp    |  2 +
+ runtime/src/iop/spu2.cpp      |  2 +
+ runtime/src/ipu/ipu.cpp       |  2 +
+ runtime/src/kernel.cpp        |  8 +++-
+ runtime/src/parts.cpp         | 60 ++++++++++++++++++++++++++++++
+ runtime/src/system.cpp        |  4 ++
+ runtime/src/vif.cpp           |  2 +
+ runtime/src/vu_micro.cpp      |  7 +++-
+ 14 files changed, 234 insertions(+), 2 deletions(-)
+ create mode 100644 runtime/include/ps2/parts.hpp
+ create mode 100644 runtime/src/parts.cpp
+
+diff --git a/host/main.cpp b/host/main.cpp
+index 2fdf426..8fcc75c 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -1,3 +1,4 @@
++#include "ps2/parts.hpp"
+ #include "ps2/system.hpp"
+ 
+ #ifdef PS2_WINDOW
+@@ -7,17 +8,85 @@
+ #include "profile.hpp"
+ #endif
+ 
++#include <array>
++#include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ void register_generated_code();
+ void register_generated_vu();
+ 
++// PS2_PARTS_CLOCK=marks: the clock counts no time but calls an empty function per component
++// (ps2_parts_mark<k>, and ps2_parts_vblank at each vblank), so an instruction trace of the run
++// (qemu -d exec) can be split by component.
++template <int K>
++__attribute__((noinline, noipa)) void ps2_parts_mark() {
++    static volatile int seen;
++    seen = K;
++}
++
++__attribute__((noinline, noipa)) void ps2_parts_vblank() {
++    static volatile int seen;
++    seen = -1;
++}
++
+ namespace {
+ 
++template <int... K>
++constexpr std::array<void (*)(), sizeof...(K)> make_marks(std::integer_sequence<int, K...>) {
++    return {&ps2_parts_mark<K>...};
++}
++
++constexpr std::array<void (*)(), ps2::parts::kParts> kMarks = make_marks(std::make_integer_sequence<int, ps2::parts::kParts>{});
++std::uint64_t g_marks = 0;
++
++std::uint64_t mark_clock() {
++    kMarks[ps2::parts::current()]();
++    return ++g_marks;
++}
++
++std::uint64_t ns_clock() {
++    return static_cast<std::uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
++// PS2_PARTS=<n>: every n vblanks a line of where the host's time went, per component (ps2/parts.hpp).
++void start_parts() {
++    using namespace ps2::parts;
++    const char *every_text = std::getenv("PS2_PARTS");
++    const char *clock = std::getenv("PS2_PARTS_CLOCK");
++    const bool marks = clock && std::strcmp(clock, "marks") == 0;
++    if (!every_text && !marks) return;
++    const std::uint64_t every = every_text && !marks ? std::strtoull(every_text, nullptr, 10) : 0;
++    start(marks ? mark_clock : ns_clock);
++    ps2::g_options.on_vblank = [every, marks] {
++        if (marks) ps2_parts_vblank();
++        static std::uint64_t last[kParts], last_entries[kParts], last_frame = ps2::frame_count();
++        const std::uint64_t frame = ps2::frame_count();
++        if (!every || frame % every != 0 || frame == last_frame) return;
++        std::uint64_t time[kParts], entries[kParts], sum = 0;
++        totals(time, entries);
++        for (int i = 0; i < kParts; ++i) sum += time[i] - last[i];
++        const double frames = static_cast<double>(frame - last_frame);
++        std::fprintf(stderr, "[parts] frames %llu-%llu: %.3f ms a frame;", static_cast<unsigned long long>(last_frame),
++                     static_cast<unsigned long long>(frame), static_cast<double>(sum) / 1e6 / frames);
++        for (int i = 0; i < kParts; ++i) {
++            const std::uint64_t t = time[i] - last[i];
++            if (t)
++                std::fprintf(stderr, " %s %.1f%% (%.0f in)", name(static_cast<Part>(i)), sum ? 100.0 * static_cast<double>(t) / static_cast<double>(sum) : 0.0,
++                             static_cast<double>(entries[i] - last_entries[i]) / frames);
++            last[i] = time[i];
++            last_entries[i] = entries[i];
++        }
++        std::fprintf(stderr, "\n");
++        last_frame = frame;
++    };
++}
++
+ int usage() {
+     std::fprintf(stderr,
+                  "usage: ps2run <elf> [--arg text]... [--frames n] [--run n] [--ntsc] [--misses file]\n"
+@@ -98,6 +167,7 @@ int main(int argc, char **argv) {
+         ps2::boot(entry, args);
+         if (!load_path.empty() && !ps2::load_state(load_path)) return 1;
+         if (run_frames) ps2::g_options.max_frames = ps2::frame_count() + run_frames;
++        start_parts();
+ #ifdef PS2_PROFILE
+         const char *profile = std::getenv("PS2_PROFILE");
+         const char *profile_from = std::getenv("PS2_PROFILE_FROM");
+diff --git a/runtime/include/ps2/parts.hpp b/runtime/include/ps2/parts.hpp
+new file mode 100644
+index 0000000..09a7b69
+--- /dev/null
++++ b/runtime/include/ps2/parts.hpp
+@@ -0,0 +1,66 @@
++#pragma once
++
++// Time per component of the machine: the EE's code, the vector units, DMA and the VIF, the GIF, the
++// GS, the IPU, the IOP, the SPU2 and the kernel. The runtime marks where each component's work starts
++// and ends (Scope); a host that wants the split gives a clock (start), and the time between two marks
++// is charged to the component that ran. Nested marks charge each component its own time only (a VU1
++// program's XGKICK is the GIF's, not VU1's).
++//
++// Off (no clock, the default) a mark costs a load and a branch. The clock is the host's: a cycle
++// counter, a monotonic clock, or anything that grows; the units of the totals are its units.
++
++#include <cstdint>
++
++namespace ps2::parts {
++
++enum Part : std::uint8_t {
++    kOther,      // outside every mark: the run loop, and the host between vblanks
++    kEe,         // the EE's generated code (with the VU0 macro instructions it inlines)
++    kVu0,        // VU0 microprograms (VCALLMS, VIF0's MSCAL)
++    kVu1,        // VU1 microprograms in the interpreter
++    kVu1Compiled,// VU1 microprograms compiled ahead of time
++    kDmaVif,     // the DMA controller and the VIFs (unpacks)
++    kGif,        // the GIF: packets to GS register writes
++    kGs,         // the GS: primitives drawn, image transfers, CLUT loads
++    kGsOut,      // the GS's display read-out (the frame the host shows)
++    kIpu,        // the IPU (MPEG decode)
++    kIop,        // the IOP's R3000 interpreter
++    kIopHle,     // the IOP's libraries at a high level, its scheduler, SIF
++    kSpu2,       // SPU2 mixing
++    kKernel,     // the EE kernel: syscalls, interrupts, alarms, the event queue
++    kHost,       // the host's own work inside a vblank (presenting, controllers)
++    kParts
++};
++
++using Clock = std::uint64_t (*)();
++
++extern Clock g_clock;
++extern Part g_part;
++
++// Starts (or with nullptr stops) the accounting; the totals start from zero.
++void start(Clock clock);
++bool running();
++// The component running now.
++inline Part current() { return g_part; }
++const char *name(Part part);
++// Time and entries per component since start, the time charged up to now.
++void totals(std::uint64_t (&time)[kParts], std::uint64_t (&entries)[kParts]);
++
++Part enter(Part part);
++void leave(Part saved);
++
++// A component's work for the length of a scope.
++class Scope {
++public:
++    explicit Scope(Part part) : saved_(g_clock ? enter(part) : kParts) {}
++    ~Scope() {
++        if (saved_ != kParts) leave(saved_);
++    }
++    Scope(const Scope &) = delete;
++    Scope &operator=(const Scope &) = delete;
++
++private:
++    Part saved_;
++};
++
++}
+diff --git a/runtime/src/dmac.cpp b/runtime/src/dmac.cpp
+index 9c80f24..5368a59 100644
+--- a/runtime/src/dmac.cpp
++++ b/runtime/src/dmac.cpp
+@@ -1,4 +1,5 @@
+ #include "dmac.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "kernel.hpp"
+ 
+@@ -302,6 +303,7 @@ void run_chain(int ch) {
+ }
+ 
+ void start(int ch) {
++    const parts::Scope part(parts::kDmaVif);
+     Channel &c = g_ch[ch];
+     c.paused = false;
+     c.tag_end = c.qwc && chain_ends_after_current(c);
+@@ -327,6 +329,7 @@ void start(int ch) {
+ }
+ 
+ void resume(int ch) {
++    const parts::Scope part(parts::kDmaVif);
+     Channel &c = g_ch[ch];
+     if (!c.paused) return;
+     c.paused = false;
+diff --git a/runtime/src/gs/gif.cpp b/runtime/src/gs/gif.cpp
+index 83274c4..4edfc32 100644
+--- a/runtime/src/gs/gif.cpp
++++ b/runtime/src/gs/gif.cpp
+@@ -1,4 +1,5 @@
+ #include "gif.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "gs.hpp"
+ #include "queue.hpp"
+@@ -239,11 +240,13 @@ void render_reset() {
+ }
+ 
+ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
++    const parts::Scope part(parts::kGif);
+     GsSink sink{path};
+     walk(g_paths[path], data, qwc, sink);
+ }
+ 
+ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
++    const parts::Scope part(parts::kGif);
+     Held &h = g_held;
+     if (!hold_here()) {
+         out(path, data, qwc);
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index c2bbe1b..d120d0d 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1,4 +1,5 @@
+ #include "gs.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "gif.hpp"
+ #include "queue.hpp"
+@@ -255,6 +256,7 @@ std::uint8_t g_carry[4];
+ std::size_t g_carried = 0;
+ 
+ void feed_image(const std::uint8_t *data, std::size_t bytes) {
++    const parts::Scope part(parts::kGs);
+ #ifdef PS2_GPU
+     if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
+ #endif
+@@ -283,6 +285,7 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
+ }
+ 
+ void local_copy() {
++    const parts::Scope part(parts::kGs);
+     const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+     const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, spsm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
+     const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, dpsm = static_cast<std::uint32_t>(buf >> 56) & 0x3Fu;
+@@ -674,6 +677,7 @@ void vblank() {
+ }
+ 
+ void kick(bool draw) {
++    const parts::Scope part(parts::kGs);
+     State &s = g_state;
+     const std::uint32_t prim = static_cast<std::uint32_t>(s.prim) & 7u;
+     const int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
+@@ -1153,6 +1157,7 @@ bool read_out(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32
+ }
+ 
+ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
++    const parts::Scope part(parts::kGsOut);
+     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
+     if (circuit < 0) return false;
+     const std::uint64_t fb = r.dispfb[circuit], disp = r.display[circuit];
+diff --git a/runtime/src/iop/cpu.cpp b/runtime/src/iop/cpu.cpp
+index 1e02271..d27b0a3 100644
+--- a/runtime/src/iop/cpu.cpp
++++ b/runtime/src/iop/cpu.cpp
+@@ -1,4 +1,5 @@
+ #include "iop.hpp"
++#include "ps2/parts.hpp"
+ #include "kernel.hpp"
+ 
+ #include <cstdio>
+@@ -61,6 +62,7 @@ std::uint32_t fetch(std::uint32_t pc) {
+ }
+ 
+ void execute(Cpu &c, std::int64_t &budget) {
++    const parts::Scope part(parts::kIop);
+     static const bool probing = load_probes();
+     while (budget-- > 0) {
+         const std::uint32_t pc = c.pc;
+diff --git a/runtime/src/iop/kernel.cpp b/runtime/src/iop/kernel.cpp
+index 83cdf01..9595a8e 100644
+--- a/runtime/src/iop/kernel.cpp
++++ b/runtime/src/iop/kernel.cpp
+@@ -1,4 +1,5 @@
+ #include "kernel.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "hw.hpp"
+ #include "io.hpp"
+@@ -574,6 +575,7 @@ void call_hle(Cpu &c, std::uint32_t id) {
+         kernel::fault("bad HLE id");
+         return;
+     }
++    const parts::Scope part(parts::kIopHle);
+     kernel::g_hle[id].function(c);
+ }
+ 
+diff --git a/runtime/src/iop/spu2.cpp b/runtime/src/iop/spu2.cpp
+index d4177d3..3eb9a49 100644
+--- a/runtime/src/iop/spu2.cpp
++++ b/runtime/src/iop/spu2.cpp
+@@ -1,4 +1,5 @@
+ #include "spu2.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "hw.hpp"
+ #include "iop.hpp"
+@@ -266,6 +267,7 @@ void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
+ }
+ 
+ void tick() {
++    const parts::Scope part(parts::kSpu2);
+     std::int16_t out[kBatch * 2];
+     std::int32_t sum[2][kBatch][2] = {};
+     std::int16_t rings[2][8][kBatch] = {};
+diff --git a/runtime/src/ipu/ipu.cpp b/runtime/src/ipu/ipu.cpp
+index b076270..3872258 100644
+--- a/runtime/src/ipu/ipu.cpp
++++ b/runtime/src/ipu/ipu.cpp
+@@ -1,4 +1,5 @@
+ #include "ipu.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "tables.hpp"
+ #include "../dmac.hpp"
+@@ -549,6 +550,7 @@ void drain() {
+ }
+ 
+ void step() {
++    const parts::Scope part(parts::kIpu);
+     if (g_busy && g_decoding) {
+         try {
+             g_starved = !run_command();
+diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
+index 3024df3..83c3381 100644
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -1,4 +1,5 @@
+ #include "kernel.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "hw.hpp"
+ #include "iop/sif.hpp"
+@@ -204,6 +205,7 @@ std::uint32_t run_guest(Cpu &c, std::uint32_t address, std::uint32_t a0, std::ui
+         c.pc &= ~kUnwind;
+         if (c.pc == kHandlerReturn) break;
+         if (c.budget <= 0) set_budget(c, 20000);
++        const parts::Scope part(parts::kEe);
+         dispatch(c, 0, 0);
+     }
+     g_guest_calls.pop_back();
+@@ -433,6 +435,7 @@ int current_thread() { return g_current; }
+ 
+ void service(Cpu &c) {
+     if (g_in_handler) return;
++    const parts::Scope part(parts::kKernel);
+     run_alarms(c);
+     if (interrupts_enabled()) {
+         for (unsigned guard = 0; guard < 16; ++guard) {
+@@ -852,7 +855,10 @@ const char *syscall_name(std::uint32_t n) {
+ 
+ namespace ps2 {
+ 
+-void syscall(Cpu &c, std::uint32_t pc) { kernel::handle_syscall(c, pc); }
++void syscall(Cpu &c, std::uint32_t pc) {
++    const parts::Scope part(parts::kKernel);
++    kernel::handle_syscall(c, pc);
++}
+ 
+ std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t) {
+     switch (reg) {
+diff --git a/runtime/src/parts.cpp b/runtime/src/parts.cpp
+new file mode 100644
+index 0000000..51921f0
+--- /dev/null
++++ b/runtime/src/parts.cpp
+@@ -0,0 +1,60 @@
++#include "ps2/parts.hpp"
++
++namespace ps2::parts {
++
++Clock g_clock = nullptr;
++Part g_part = kOther;
++
++namespace {
++
++std::uint64_t g_last = 0;
++std::uint64_t g_time[kParts];
++std::uint64_t g_entries[kParts];
++
++constexpr const char *kNames[kParts] = {"other", "ee",  "vu0",  "vu1",  "vu1-compiled", "dma-vif", "gif",   "gs",
++                                        "gs-out", "ipu", "iop", "iop-hle", "spu2",       "kernel",  "host"};
++
++void charge(Part part) {
++    // The clock is read after g_part changed, so a clock that watches it (an instruction trace's
++    // marks) sees the component that runs from now on.
++    const std::uint64_t t = g_clock();
++    g_time[part] += t - g_last;
++    g_last = t;
++}
++
++}
++
++void start(Clock clock) {
++    for (unsigned i = 0; i < kParts; ++i) g_time[i] = g_entries[i] = 0;
++    g_clock = clock;
++    if (clock) g_last = clock();
++}
++
++bool running() { return g_clock != nullptr; }
++
++const char *name(Part part) { return part < kParts ? kNames[part] : "?"; }
++
++void totals(std::uint64_t (&time)[kParts], std::uint64_t (&entries)[kParts]) {
++    if (g_clock) charge(g_part);
++    for (unsigned i = 0; i < kParts; ++i) {
++        time[i] = g_time[i];
++        entries[i] = g_entries[i];
++    }
++}
++
++Part enter(Part part) {
++    const Part was = g_part;
++    g_part = part;
++    ++g_entries[part];
++    charge(was);
++    return was;
++}
++
++void leave(Part saved) {
++    const Part was = g_part;
++    g_part = saved;
++    // a clock stopped inside a scope: nothing more to charge
++    if (g_clock) charge(was);
++}
++
++}
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 17bc800..ceaa674 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -1,4 +1,5 @@
+ #include "dmac.hpp"
++#include "ps2/parts.hpp"
+ #include "gs/gif.hpp"
+ #include "vif.hpp"
+ #include "vu_micro.hpp"
+@@ -74,6 +75,7 @@ std::uint64_t next_event_time() {
+ }
+ 
+ void run_due_events() {
++    const parts::Scope part(parts::kKernel);
+     sync_iop();
+     for (;;) {
+         const std::uint64_t t = now();
+@@ -419,6 +421,7 @@ bool load_elf(const std::uint8_t *bytes, std::size_t size, std::uint32_t &entry)
+ }
+ 
+ void sync_iop() {
++    const parts::Scope part(parts::kIopHle);
+     const std::uint64_t t = now();
+     if (t > g_iop_synced) {
+         iop::run(t - g_iop_synced);
+@@ -486,6 +489,7 @@ int run() {
+             continue;
+         }
+         if (c.budget <= 0) refill(c);
++        const parts::Scope part(parts::kEe);
+         dispatch(c, 0, 0);
+     }
+     kernel::dump();
+diff --git a/runtime/src/vif.cpp b/runtime/src/vif.cpp
+index b9e5bcd..6936e32 100644
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -1,4 +1,5 @@
+ #include "vif.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "dmac.hpp"
+ #include "gs/gif.hpp"
+@@ -311,6 +312,7 @@ void stats() {
+ }
+ 
+ void transfer_words(int unit, const std::uint8_t *data, std::uint32_t count) {
++    const parts::Scope part(parts::kDmaVif);
+     if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, count, 1, data, count * 4);
+     Unit &u = state(unit);
+     if (u.pending.empty() && !u.stalled) {
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 0a782de..8eaf986 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -1,4 +1,5 @@
+ #include "vu_micro.hpp"
++#include "ps2/parts.hpp"
+ 
+ #include "gs/gif.hpp"
+ #include "gs/queue.hpp"
+@@ -983,7 +984,10 @@ void run_entry(int unit, std::uint32_t pc) {
+                 return;
+             }
+             if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
+-            else fn(g_vu1, g_vu1_mem);
++            else {
++                const parts::Scope part(parts::kVu1Compiled);
++                fn(g_vu1, g_vu1_mem);
++            }
+             return;
+         }
+     }
+@@ -1133,6 +1137,7 @@ void run_fast(int n, std::uint32_t address) {
+ }
+ 
+ void run(int n, std::uint32_t address) {
++    const parts::Scope part(n == 0 ? parts::kVu0 : parts::kVu1);
+     static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
+     if (n == 1 && !exact) {
+         interpret(n, address);

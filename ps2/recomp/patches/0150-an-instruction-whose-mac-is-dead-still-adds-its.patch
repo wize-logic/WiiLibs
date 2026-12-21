@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 20:00:16 -0500
+Subject: [PATCH] vurecomp: an instruction whose MAC is dead still adds its
+ sticky status bits, and a program that reads no flags sets them as the
+ interpreter does
+
+The interpreter updates MAC and status on every flag-setting upper instruction while the micro memory holds
+a flag reader. A compiled program dropped the flags of an instruction whose MAC a later one replaced, and
+with them the status's sticky bits (ZS, SS, OS) a later program's FSAND reads; a program with no flag reader
+of its own set none at all. Now such an instruction ORs in its sticky bits (vuops::sticky), and a program
+that reads no flags updates them when vu::flags_used(1) says the memory has a reader.
+---
+ recomp/vurecomp.cpp            | 40 +++++++++++++++++++++++++++-------
+ runtime/include/ps2/vu_ops.hpp | 17 +++++++++++++++
+ runtime/src/vu_micro.cpp       |  8 +++++++
+ 3 files changed, 57 insertions(+), 8 deletions(-)
+
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index f4a01ea..f4fd6e9 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -37,6 +37,12 @@ const char *const kLane = "xyzw";
+ 
+ bool lane(unsigned dest, int i) { return dest & (8u >> i); }
+ 
++// What an upper instruction that sets the flags does with them. The interpreter updates MAC and status
++// on every such instruction while the micro memory holds a flag reader (scan_flags), so a compiled program
++// keeps its MAC to the next reader (Live) and otherwise its status's sticky bits (Sticky); a program that
++// reads no flags sets them only when the memory around it has a reader (Guard: vu::flags_used at entry).
++enum FlagMode { kFlagsNone, kFlagsLive, kFlagsSticky, kFlagsGuard };
++
+ struct Upper {
+     std::string pre, post;
+     bool sets_flags = false;
+@@ -56,13 +62,23 @@ std::string vreg(unsigned i) { return i ? std::format("vload(r.vf[{}])", i) : "v
+ std::string shadow(int reg) { return reg == kAcc ? "nacc" : std::format("n{}", reg); }
+ std::string raw(int reg) { return reg == kAcc ? "r.acc" : std::format("r.vf[{}]", reg); }
+ 
++std::string set_flags_code(FlagMode mode, const std::string &value, unsigned d) {
++    switch (mode) {
++    case kFlagsLive: return std::format("flags(r, {}, {}u); fl.set_mac(r.mac, r.status); ", value, d);
++    case kFlagsSticky: return std::format("sticky(r, {}, {}u); ", value, d);
++    case kFlagsGuard: return std::format("if (fu) flags(r, {}, {}u); ", value, d);
++    default: return "";
++    }
++}
++
+ std::string lane_mask(unsigned d) {
+     std::string mask = "vlanes(";
+     for (int i = 0; i < 4; ++i) mask += std::string(i ? ", " : "") + (lane(d, i) ? "0xFFFFFFFFu" : "0u");
+     return mask + ")";
+ }
+ 
+-Upper upper(std::uint32_t hi, bool flags_live) {
++Upper upper(std::uint32_t hi, FlagMode fmode) {
++    const bool flags_live = fmode != kFlagsNone;
+     Upper u;
+     const unsigned dest = (hi >> 21) & 15u, ft = (hi >> 16) & 31u, fs = (hi >> 11) & 31u, fd = (hi >> 6) & 31u, bc = hi & 3u;
+     const unsigned funct = hi & 63u;
+@@ -211,14 +227,14 @@ Upper upper(std::uint32_t hi, bool flags_live) {
+         }
+         if (!e.empty()) u.pre += std::format("const v4u uv = {}; ", e);
+         if (target == 0) {
+-            u.post = std::format("{{ Reg128 uf; vstore(uf, uv); flags(r, uf, {}u); fl.set_mac(r.mac, r.status); }} ", d);
++            u.post = std::format("{{ Reg128 uf; vstore(uf, uv); {}}} ", set_flags_code(fmode, "uf", d));
+             u.sets_flags = true;
+             return u;
+         }
+         if (d == 0xF) u.post += std::format("vstore({}, uv); ", dst);
+         else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
+         u.sets_flags = flags;
+-        if (flags && flags_live) u.post += std::format("flags(r, {}, {}u); fl.set_mac(r.mac, r.status); ", dst, d);
++        if (flags && flags_live) u.post += set_flags_code(fmode, dst, d);
+         return u;
+     }
+     for (int i = 0; i < 4; ++i) {
+@@ -253,14 +269,14 @@ Upper upper(std::uint32_t hi, bool flags_live) {
+         u.post = "{ Reg128 uf{}; ";
+         for (int i = 0; i < 4; ++i)
+             if (lane(d, i)) u.post += std::format("uf.w[{}] = u{}; ", i, kLane[i]);
+-        u.post += std::format("flags(r, uf, {}u); fl.set_mac(r.mac, r.status); }} ", d);
++        u.post += set_flags_code(fmode, "uf", d) + "} ";
+         u.sets_flags = true;
+         return u;
+     }
+     for (int i = 0; i < 4; ++i)
+         if (lane(d, i)) u.post += std::format("{}.w[{}] = u{}; ", dst, i, kLane[i]);
+     u.sets_flags = flags;
+-    if (flags && flags_live) u.post += std::format("flags(r, {}, {}u); fl.set_mac(r.mac, r.status); ", dst, d);
++    if (flags && flags_live) u.post += set_flags_code(fmode, dst, d);
+     return u;
+ }
+ 
+@@ -449,7 +465,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc) {
+     return l;
+ }
+ 
+-bool upper_sets_flags(std::uint32_t hi) { return upper(hi, true).sets_flags; }
++bool upper_sets_flags(std::uint32_t hi) { return upper(hi, kFlagsLive).sets_flags; }
+ 
+ void replace_all(std::string &s, const std::string &from, const std::string &to) {
+     for (std::size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) s.replace(at, from.size(), to);
+@@ -484,6 +500,13 @@ int vi_written(const std::string &code) {
+     return std::atoi(code.c_str() + at + 10);
+ }
+ 
++// whether any upper instruction of the program sets the flags (a program without one needs no fu)
++bool o_guard(const Program &p, const std::vector<std::uint32_t> &pcs) {
++    for (std::uint32_t pc : pcs)
++        if (upper_sets_flags(word(p.code, pc + 4))) return true;
++    return false;
++}
++
+ std::string generate(const Program &p, std::string &name) {
+     const std::vector<std::uint32_t> pcs = ps2::vu::reachable(p.code.data(), kMask, p.entry);
+     std::set<std::uint32_t> in(pcs.begin(), pcs.end());
+@@ -566,10 +589,11 @@ std::string generate(const Program &p, std::string &name) {
+     }
+     std::set<int> shadowed;
+     for (std::uint32_t pc : pcs)
+-        for (int reg : upper(word(p.code, pc + 4), true).shadow_reads) shadowed.insert(reg);
++        for (int reg : upper(word(p.code, pc + 4), kFlagsLive).shadow_reads) shadowed.insert(reg);
+     name = std::format("vu1_{:016X}", p.key);
+     std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n    FlagPipe fl;\n    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
+                                 name);
++    if (!any_flags && o_guard(p, pcs)) o += "    const bool fu = vu::flags_used(1);\n    (void)fu;\n";
+     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
+     for (int reg : shadowed) o += std::format("    v4u {} = vfix(vload({}));\n", shadow(reg), raw(reg));
+     o += std::format("    goto {};\n", label(p.entry & kMask));
+@@ -577,7 +601,7 @@ std::string generate(const Program &p, std::string &name) {
+         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+         bool out_live = false;
+         for (std::int64_t s : successors(pc)) out_live = out_live || s < 0 || !in.count(static_cast<std::uint32_t>(s)) || live_in[static_cast<std::uint32_t>(s)];
+-        const Upper u = upper(hi, any_status ? true : (any_flags && out_live));
++        const Upper u = upper(hi, any_status || (any_flags && out_live) ? kFlagsLive : any_flags ? kFlagsSticky : kFlagsGuard);
+         const Lower &l = lowers[pc];
+         std::string body;
+         if (keep_bk.count(pc)) body += std::format("next_bk = r.vi[{}]; ", def[pc]);
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index b0eaa9c..27c5be5 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -18,6 +18,9 @@ void kick(int unit, std::uint32_t address);
+ std::uint32_t top(int unit);
+ std::uint32_t itop(int unit);
+ void interpret(int unit, std::uint32_t pc);
++// whether the unit's micro memory holds an instruction that reads the MAC or status flags (the interpreter
++// updates them only then)
++bool flags_used(int unit);
+ 
+ using ProgramFn = void (*)(Vu0Regs &r, std::uint8_t *mem);
+ 
+@@ -490,6 +493,20 @@ PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
+     r.status = (status & ~0x30u) | (r.status & 0x30u);
+ }
+ 
++// The sticky bits (ZS, SS, US, OS) flags() would add to the status for v: for an instruction whose MAC
++// a later one replaces before any reader.
++PS2_VU_INLINE void sticky(Vu0Regs &r, const Reg128 &v, unsigned dest) {
++    std::uint32_t s = 0;
++    for (int i = 0; i < 4; ++i) {
++        if (!(dest & (8u >> i))) continue;
++        const std::uint32_t x = v.w[i];
++        if (!(x & 0x7F800000u)) s |= 0x40u;
++        if (x & 0x80000000u) s |= 0x80u;
++        if ((x & 0x7FFFFFFFu) == 0x7FFFFFFFu) s |= 0x200u;
++    }
++    r.status |= s;
++}
++
+ PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
+     const std::int32_t lim = fp::key(w & fp::kAbs);
+     std::uint32_t f = 0;
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 0a782de..6f5e9f9 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -896,6 +896,14 @@ bool g_chaining = false;
+ std::int64_t g_chained = -1;
+ std::uint64_t g_last_key = 0;
+ 
++bool flags_used(int unit) {
++    if (g_scan[unit & 1]) {
++        const Unit u = unit_of(unit & 1);
++        scan_flags(unit & 1, u.code, u.code_mask + 1);
++    }
++    return g_flags_used[unit & 1];
++}
++
+ void interpret(int unit, std::uint32_t pc) {
+     if (unit == 1 && g_capture) {
+         *g_capture = pc;

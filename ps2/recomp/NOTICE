@@ -1,0 +1,9 @@
+ps2/recomp/ is ps2-web-recomp (https://github.com/snuri00/ps2-web-recomp), MIT License,
+Copyright (c) 2026 Samir Nuri (LICENSE), vendored pristine at the commit ps2/recomp/UPSTREAM.json
+records. web/ and docs/ are not vendored.
+
+runtime/src/ipu/tables.hpp keeps the BSD 2-clause notice of Play! (https://github.com/jpd002/Play-),
+from which its VLC tables are adapted (runtime/src/ipu/NOTICE).
+
+WiiLibs' changes to this code are the patch files in ps2/recomp/patches/, applied in the build
+tree, never to this copy.

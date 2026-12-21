@@ -1,0 +1,403 @@
+From b7fb6262a26823ae62b38b58b46e28f4e99d3c39 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:55:32 -0500
+Subject: [PATCH 24/26] iop: little-endian RAM, IRX images, SIF packets and
+ SPU2 DMA on big-endian hosts
+
+---
+ runtime/src/iop/hw.cpp     |  18 +++---
+ runtime/src/iop/iop.hpp    |  22 ++++++--
+ runtime/src/iop/kernel.cpp |   8 +--
+ runtime/src/iop/sif.cpp    | 112 +++++++++++++++++++++++--------------
+ runtime/src/iop/spu2.cpp   |  24 +++++---
+ 5 files changed, 116 insertions(+), 68 deletions(-)
+
+diff --git a/runtime/src/iop/hw.cpp b/runtime/src/iop/hw.cpp
+index 4505e58..a860c8b 100644
+--- a/runtime/src/iop/hw.cpp
++++ b/runtime/src/iop/hw.cpp
+@@ -31,17 +31,15 @@ std::uint8_t read8(std::uint32_t a) {
+ 
+ std::uint16_t read16(std::uint32_t a) {
+     const std::uint32_t p = phys(a);
+-    std::uint16_t v;
+-    if (is_ram(p)) { std::memcpy(&v, g_ram + (p & (kRamSize - 1)), 2); return v; }
+-    if (is_scratchpad(p)) { std::memcpy(&v, g_scratchpad + (p & 0x3FEu), 2); return v; }
++    if (is_ram(p)) return le_get<std::uint16_t>(g_ram + (p & (kRamSize - 1)));
++    if (is_scratchpad(p)) return le_get<std::uint16_t>(g_scratchpad + (p & 0x3FEu));
+     return static_cast<std::uint16_t>(hw::read(p, 2));
+ }
+ 
+ std::uint32_t read32(std::uint32_t a) {
+     const std::uint32_t p = phys(a);
+-    std::uint32_t v;
+-    if (is_ram(p)) { std::memcpy(&v, g_ram + (p & (kRamSize - 1)), 4); return v; }
+-    if (is_scratchpad(p)) { std::memcpy(&v, g_scratchpad + (p & 0x3FCu), 4); return v; }
++    if (is_ram(p)) return le_get<std::uint32_t>(g_ram + (p & (kRamSize - 1)));
++    if (is_scratchpad(p)) return le_get<std::uint32_t>(g_scratchpad + (p & 0x3FCu));
+     return hw::read(p, 4);
+ }
+ 
+@@ -54,15 +52,15 @@ void write8(std::uint32_t a, std::uint8_t v) {
+ 
+ void write16(std::uint32_t a, std::uint16_t v) {
+     const std::uint32_t p = phys(a);
+-    if (is_ram(p)) { std::memcpy(g_ram + (p & (kRamSize - 1)), &v, 2); return; }
+-    if (is_scratchpad(p)) { std::memcpy(g_scratchpad + (p & 0x3FEu), &v, 2); return; }
++    if (is_ram(p)) { le_put(g_ram + (p & (kRamSize - 1)), v); return; }
++    if (is_scratchpad(p)) { le_put(g_scratchpad + (p & 0x3FEu), v); return; }
+     hw::write(p, v, 2);
+ }
+ 
+ void write32(std::uint32_t a, std::uint32_t v) {
+     const std::uint32_t p = phys(a);
+-    if (is_ram(p)) { std::memcpy(g_ram + (p & (kRamSize - 1)), &v, 4); return; }
+-    if (is_scratchpad(p)) { std::memcpy(g_scratchpad + (p & 0x3FCu), &v, 4); return; }
++    if (is_ram(p)) { le_put(g_ram + (p & (kRamSize - 1)), v); return; }
++    if (is_scratchpad(p)) { le_put(g_scratchpad + (p & 0x3FCu), v); return; }
+     hw::write(p, v, 4);
+ }
+ 
+diff --git a/runtime/src/iop/iop.hpp b/runtime/src/iop/iop.hpp
+index 275374b..578274f 100644
+--- a/runtime/src/iop/iop.hpp
++++ b/runtime/src/iop/iop.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "ps2/cpu.hpp"
++
+ #include <cstdint>
+ #include <cstring>
+ #include <functional>
+@@ -33,13 +35,23 @@ inline std::uint32_t phys(std::uint32_t a) { return a & 0x1FFFFFFFu; }
+ 
+ inline std::uint8_t *ram_ptr(std::uint32_t a) { return g_ram + (phys(a) & (kRamSize - 1)); }
+ 
+-inline std::uint32_t ram32(std::uint32_t a) {
+-    std::uint32_t v;
+-    std::memcpy(&v, ram_ptr(a), 4);
+-    return v;
++// A little-endian guest integer at p (IOP RAM, SPU2 RAM, EE RAM, packets), on any host.
++template <typename T>
++inline T le_get(const void *p) {
++    T v;
++    std::memcpy(&v, p, sizeof v);
++    return ps2::le(v);
++}
++
++template <typename T>
++inline void le_put(void *p, T v) {
++    v = ps2::le(v);
++    std::memcpy(p, &v, sizeof v);
+ }
+ 
+-inline void set_ram32(std::uint32_t a, std::uint32_t v) { std::memcpy(ram_ptr(a), &v, 4); }
++inline std::uint32_t ram32(std::uint32_t a) { return le_get<std::uint32_t>(ram_ptr(a)); }
++
++inline void set_ram32(std::uint32_t a, std::uint32_t v) { le_put(ram_ptr(a), v); }
+ 
+ inline std::string ram_string(std::uint32_t a, std::size_t limit = 256) {
+     std::string s;
+diff --git a/runtime/src/iop/kernel.cpp b/runtime/src/iop/kernel.cpp
+index 9349970..83cdf01 100644
+--- a/runtime/src/iop/kernel.cpp
++++ b/runtime/src/iop/kernel.cpp
+@@ -170,8 +170,8 @@ void relink_hle_imports() {
+ 
+ struct Elf {
+     const std::vector<std::uint8_t> &data;
+-    std::uint32_t u32(std::size_t o) const { std::uint32_t v; std::memcpy(&v, data.data() + o, 4); return v; }
+-    std::uint16_t u16(std::size_t o) const { std::uint16_t v; std::memcpy(&v, data.data() + o, 2); return v; }
++    std::uint32_t u32(std::size_t o) const { return le_get<std::uint32_t>(data.data() + o); }
++    std::uint16_t u16(std::size_t o) const { return le_get<std::uint16_t>(data.data() + o); }
+ };
+ 
+ void relocate(const Elf &elf, std::uint32_t base, std::uint32_t size, bool v2) {
+@@ -182,8 +182,8 @@ void relocate(const Elf &elf, std::uint32_t base, std::uint32_t size, bool v2) {
+         if (offset < 0 || offset + 4 > size) return reinterpret_cast<std::uint8_t *>(&dummy);
+         return ram_ptr(base + static_cast<std::uint32_t>(offset));
+     };
+-    auto get = [&](std::int64_t o) { std::uint32_t v; std::memcpy(&v, word(o), 4); return v; };
+-    auto put = [&](std::int64_t o, std::uint32_t v) { std::memcpy(word(o), &v, 4); };
++    auto get = [&](std::int64_t o) { return le_get<std::uint32_t>(word(o)); };
++    auto put = [&](std::int64_t o, std::uint32_t v) { le_put(word(o), v); };
+     for (std::uint32_t i = 0; i < shnum; ++i) {
+         const std::size_t sh = shoff + i * shentsize;
+         if (elf.u32(sh + 4) != 9) continue;
+diff --git a/runtime/src/iop/sif.cpp b/runtime/src/iop/sif.cpp
+index 710e6b3..bdc6a42 100644
+--- a/runtime/src/iop/sif.cpp
++++ b/runtime/src/iop/sif.cpp
+@@ -89,17 +89,50 @@ std::uint64_t g_ee_dma_done = 0;
+ 
+ template <typename T>
+ T ee_read(std::uint32_t a) {
++    return ps2::load<T>(g_ram + (a & (kRamSize - 1)));
++}
++
++std::uint32_t word_at(const std::uint8_t *packet, std::uint32_t offset) { return ps2::load<std::uint32_t>(packet + offset); }
++
++// A packet structure (all 32-bit words) from the little-endian bytes the EE wrote.
++template <typename T>
++T packet_struct(const std::uint8_t *packet) {
++    static_assert(sizeof(T) % 4 == 0 && std::is_trivially_copyable_v<T>, "packets are words");
+     T v;
+-    std::memcpy(&v, g_ram + (a & (kRamSize - 1)), sizeof v);
++    std::memcpy(&v, packet, sizeof v);
++    if constexpr (kBigEndianHost) {
++        auto *bytes = reinterpret_cast<std::uint8_t *>(&v);
++        for (std::size_t i = 0; i < sizeof v; i += 4) {
++            std::uint32_t w;
++            std::memcpy(&w, bytes + i, 4);
++            w = le(w);
++            std::memcpy(bytes + i, &w, 4);
++        }
++    }
+     return v;
+ }
+ 
+-void send(const void *packet, std::uint32_t size) {
+-    const auto *bytes = static_cast<const std::uint8_t *>(packet);
+-    g_outgoing.emplace_back(bytes, bytes + size);
++// A packet already in the EE's byte order.
++void send_bytes(std::vector<std::uint8_t> bytes) {
++    g_outgoing.push_back(std::move(bytes));
+     pump();
+ }
+ 
++// A packet of host 32-bit words (a structure or an array), sent little-endian.
++std::vector<std::uint8_t> packet_bytes(const void *packet, std::uint32_t size) {
++    const auto *host = static_cast<const std::uint8_t *>(packet);
++    std::vector<std::uint8_t> bytes(host, host + size);
++    if constexpr (kBigEndianHost)
++        for (std::uint32_t i = 0; i + 4 <= size; i += 4) {
++            std::uint32_t w;
++            std::memcpy(&w, host + i, 4);
++            ps2::store<std::uint32_t>(bytes.data() + i, w);
++        }
++    return bytes;
++}
++
++void send(const void *packet, std::uint32_t size) { send_bytes(packet_bytes(packet, size)); }
++
+ Rend make_rend(const Header &h, std::uint32_t record, std::uint32_t packet, std::uint32_t rpc, std::uint32_t client, std::uint32_t command) {
+     Rend r{};
+     r.header.size_word = sizeof(Rend);
+@@ -129,13 +162,13 @@ void deliver_request(std::uint32_t queue) {
+ }
+ 
+ void bind(const std::uint8_t *packet) {
+-    const auto *h = reinterpret_cast<const Header *>(packet);
++    const Header header = packet_struct<Header>(packet), *h = &header;
+     std::uint32_t record, paddr, rpc, client, server;
+-    std::memcpy(&record, packet + 16, 4);
+-    std::memcpy(&paddr, packet + 20, 4);
+-    std::memcpy(&rpc, packet + 24, 4);
+-    std::memcpy(&client, packet + 28, 4);
+-    std::memcpy(&server, packet + 32, 4);
++    record = word_at(packet, 16);
++    paddr = word_at(packet, 20);
++    rpc = word_at(packet, 24);
++    client = word_at(packet, 28);
++    server = word_at(packet, 32);
+     Rend r = make_rend(*h, record, paddr, rpc, client, 0x80000009u);
+     r.server_data = server ^ kServerXor;
+     r.buffer = kRpcRecvAddr;
+@@ -150,7 +183,7 @@ void bind(const std::uint8_t *packet) {
+ 
+ void call(const std::uint8_t *packet) {
+     Call c;
+-    std::memcpy(&c, packet, sizeof c);
++    c = packet_struct<Call>(packet);
+     const std::uint32_t server = c.server_data ^ kServerXor;
+     auto it = g_servers.find(server);
+     if (it == g_servers.end()) {
+@@ -183,25 +216,25 @@ void call(const std::uint8_t *packet) {
+ 
+ void other_data(const std::uint8_t *packet) {
+     std::uint32_t record, paddr, rpc, receive, src, dst, size;
+-    std::memcpy(&record, packet + 16, 4);
+-    std::memcpy(&paddr, packet + 20, 4);
+-    std::memcpy(&rpc, packet + 24, 4);
+-    std::memcpy(&receive, packet + 28, 4);
+-    std::memcpy(&src, packet + 32, 4);
+-    std::memcpy(&dst, packet + 36, 4);
+-    std::memcpy(&size, packet + 40, 4);
++    record = word_at(packet, 16);
++    paddr = word_at(packet, 20);
++    rpc = word_at(packet, 24);
++    receive = word_at(packet, 28);
++    src = word_at(packet, 32);
++    dst = word_at(packet, 36);
++    size = word_at(packet, 40);
+     std::memcpy(g_ram + (dst & (kRamSize - 1)), iop::ram_ptr(src), size);
+     watch_span(dst, size, "sif:other_data");
+-    Rend r = make_rend(*reinterpret_cast<const Header *>(packet), record, paddr, rpc, receive, 0x8000000Cu);
++    Rend r = make_rend(packet_struct<Header>(packet), record, paddr, rpc, receive, 0x8000000Cu);
+     send(&r, sizeof r);
+ }
+ 
+ void command(std::uint32_t src, std::uint32_t size) {
+     const std::uint8_t *packet = g_ram + (src & (kRamSize - 1));
+-    const auto *h = reinterpret_cast<const Header *>(packet);
++    const Header header = packet_struct<Header>(packet), *h = &header;
+     if (g_options.trace_iop_modules) {
+         std::uint32_t words[14];
+-        std::memcpy(words, packet, sizeof words);
++        for (std::uint32_t i = 0; i < sizeof words / 4; ++i) words[i] = word_at(packet, i * 4);
+         if (h->cid == 0x8000000Au) {
+             std::fprintf(stderr, "[sif] call server 0x%08X fn %u send %u recv %u mode %u args", words[13] ^ kServerXor, words[8], words[9], words[11], words[12]);
+             for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %08X", ee_read<std::uint32_t>(g_data_addr + i * 4));
+@@ -217,14 +250,14 @@ void command(std::uint32_t src, std::uint32_t size) {
+     switch (h->cid) {
+     case 0x80000001u: {
+         std::uint32_t index, value;
+-        std::memcpy(&index, packet + 16, 4);
+-        std::memcpy(&value, packet + 20, 4);
++        index = word_at(packet, 16);
++        value = word_at(packet, 20);
+         g_sreg[index & 31u] = value;
+         break;
+     }
+     case 0x80000002u: {
+         std::uint32_t address;
+-        std::memcpy(&address, packet + 16, 4);
++        address = word_at(packet, 16);
+         if (h->opt == 0) {
+             g_ee_recv = address & (kRamSize - 1);
+         } else {
+@@ -235,7 +268,7 @@ void command(std::uint32_t src, std::uint32_t size) {
+     }
+     case 0x80000008u: {
+         std::uint32_t words[12];
+-        std::memcpy(words, packet, sizeof words);
++        for (std::uint32_t i = 0; i < sizeof words / 4; ++i) words[i] = word_at(packet, i * 4);
+         const std::uint32_t client = words[7], cmd = words[8];
+         if (cmd == 0x80000009u) {
+             iop::write32(client + 36, words[9]);
+@@ -297,8 +330,7 @@ void read_reboot_image(const std::string &image_path) {
+ 
+ void reboot(std::uint32_t src) {
+     const std::uint8_t *packet = g_ram + (src & (kRamSize - 1));
+-    std::uint32_t args_size;
+-    std::memcpy(&args_size, packet + 16, 4);
++    const std::uint32_t args_size = word_at(packet, 16);
+     const std::string path(reinterpret_cast<const char *>(packet + 24), strnlen(reinterpret_cast<const char *>(packet + 24), std::min<std::uint32_t>(args_size, 80)));
+     std::fprintf(stderr, "[sif] IOP reboot requested with \"%s\"\n", path.c_str());
+     if (path.find("IOPRP") != std::string::npos) g_fileio_async = true;
+@@ -411,10 +443,10 @@ void install_iop_side() {
+         if (extra) { std::memcpy(g_ram + (dst & (kRamSize - 1)), iop::ram_ptr(src), extra); watch_span(dst, extra, "sif:send_cmd"); }
+         std::vector<std::uint8_t> bytes(size);
+         std::memcpy(bytes.data(), iop::ram_ptr(packet), size);
+-        const std::uint32_t words[2] = {(size & 0xFFu) | (extra << 8), dst};
+-        std::memcpy(bytes.data(), words, 8);
+-        std::memcpy(bytes.data() + 8, &cid, 4);
+-        send(bytes.data(), size);
++        ps2::store<std::uint32_t>(bytes.data(), (size & 0xFFu) | (extra << 8));
++        ps2::store<std::uint32_t>(bytes.data() + 4, dst);
++        ps2::store<std::uint32_t>(bytes.data() + 8, cid);
++        send_bytes(std::move(bytes));
+         c.r[2] = 1;
+     };
+     def("sifcmd", 12, "sceSifSendCmd", send_cmd);
+@@ -498,9 +530,10 @@ void install_iop_side() {
+ void fileio_reply(std::uint32_t args, std::uint32_t command, const std::vector<std::uint32_t> &body) {
+     if (g_fileio_result) {
+         const std::uint32_t header[4] = {ee_read<std::uint32_t>(args), command, ee_read<std::uint32_t>(args + 4), ee_read<std::uint32_t>(args + 8)};
+-        std::memcpy(g_ram + (g_fileio_result & (kRamSize - 1)), header, 16);
++        std::uint8_t *out = g_ram + (g_fileio_result & (kRamSize - 1));
++        for (std::size_t i = 0; i < 4; ++i) ps2::store<std::uint32_t>(out + i * 4, header[i]);
+         watch_span(g_fileio_result, 16, "sif:fileio_hdr");
+-        std::memcpy(g_ram + (g_fileio_result & (kRamSize - 1)) + 16, body.data(), body.size() * 4);
++        for (std::size_t i = 0; i < body.size(); ++i) ps2::store<std::uint32_t>(out + 16 + i * 4, body[i]);
+         watch_span(g_fileio_result + 16, static_cast<std::uint32_t>(body.size() * 4), "sif:fileio_body");
+     }
+     const std::uint32_t packet[4] = {16, 0, 0x80000011u, 0};
+@@ -790,7 +823,7 @@ void pump() {
+             std::fprintf(stderr, "[sif] bind to 0x%08X timed out\n", it->first);
+             Rend r = it->second.reply;
+             r.server_data = 0;
+-            g_outgoing.emplace_back(reinterpret_cast<const std::uint8_t *>(&r), reinterpret_cast<const std::uint8_t *>(&r) + sizeof r);
++            g_outgoing.push_back(packet_bytes(&r, sizeof r));
+             it = g_binds.erase(it);
+         } else {
+             ++it;
+@@ -799,14 +832,9 @@ void pump() {
+     if (g_options.trace_iop_hle && !g_outgoing.empty() && !g_processed) std::fprintf(stderr, "[sif] %zu packets wait for the EE\n", g_outgoing.size());
+     if (!g_processed || g_outgoing.empty() || !g_ee_recv) return;
+     if (g_options.trace_iop_modules) {
+-        std::uint32_t cid;
+-        std::memcpy(&cid, g_outgoing.front().data() + 8, 4);
+-        std::fprintf(stderr, "[sif] to EE: command 0x%08X:", cid);
+-        for (std::size_t i = 0; i < g_outgoing.front().size() / 4 && i < 16; ++i) {
+-            std::uint32_t w;
+-            std::memcpy(&w, g_outgoing.front().data() + i * 4, 4);
+-            std::fprintf(stderr, " %08X", w);
+-        }
++        std::fprintf(stderr, "[sif] to EE: command 0x%08X:", word_at(g_outgoing.front().data(), 8));
++        for (std::size_t i = 0; i < g_outgoing.front().size() / 4 && i < 16; ++i)
++            std::fprintf(stderr, " %08X", word_at(g_outgoing.front().data(), static_cast<std::uint32_t>(i * 4)));
+         std::fprintf(stderr, "\n");
+     }
+     const std::vector<std::uint8_t> packet = std::move(g_outgoing.front());
+diff --git a/runtime/src/iop/spu2.cpp b/runtime/src/iop/spu2.cpp
+index 913db60..1e9c868 100644
+--- a/runtime/src/iop/spu2.cpp
++++ b/runtime/src/iop/spu2.cpp
+@@ -75,6 +75,8 @@ struct Core {
+     std::uint16_t regs[0x200] = {};
+ };
+ 
++// SPU2 RAM as native halfwords: the hardware addresses it only in halfwords, so
++// DMA swaps each one from or to little-endian IOP RAM (dma, feed_input).
+ std::vector<std::uint16_t> g_ram(kRamWords);
+ Core g_cores[2];
+ std::uint32_t g_statx_settling[2] = {};
+@@ -215,8 +217,8 @@ void feed_input(int core) {
+         const std::uint8_t *src = ram_ptr(t.madr);
+         for (std::uint32_t i = 0; i < frames; ++i) {
+             std::int16_t l, r;
+-            std::memcpy(&l, src + i * 2, 2);
+-            std::memcpy(&r, src + chunk / 2 + i * 2, 2);
++            l = le_get<std::int16_t>(src + i * 2);
++            r = le_get<std::int16_t>(src + chunk / 2 + i * 2);
+             const unsigned slot = (k.input_read + k.input_count + i) % kInputFrames;
+             k.input[slot][0] = l;
+             k.input[slot][1] = r;
+@@ -574,8 +576,8 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
+     for (std::uint32_t i = 0; i < halfwords; ++i) {
+         std::uint16_t *spu = &g_ram[(k.tsa + i) & kRamMask];
+         std::uint8_t *iop = ram_ptr(madr + i * 2);
+-        if (to_spu) std::memcpy(spu, iop, 2);
+-        else std::memcpy(iop, spu, 2);
++        if (to_spu) *spu = le_get<std::uint16_t>(iop);
++        else le_put(iop, *spu);
+     }
+     k.tsa = (k.tsa + halfwords) & kRamMask;
+     if (channel >= 0) kernel::schedule(kernel::now() + 64 + words / 4, kernel::Job{kernel::kJobDmaDone, static_cast<std::uint32_t>(channel)});
+@@ -600,10 +602,18 @@ void dump_audio(const char *path) {
+     std::FILE *f = std::fopen(path, "wb");
+     if (!f) return;
+     const std::uint32_t bytes = static_cast<std::uint32_t>(g_audio.size() * 2);
+-    const std::uint32_t header[] = {0x46464952u, 36 + bytes, 0x45564157u, 0x20746D66u, 16,         0x00020001u,
+-                                    48000,       48000 * 4,  0x00100004u, 0x61746164u, bytes};
++    std::uint32_t header[] = {0x46464952u, 36 + bytes, 0x45564157u, 0x20746D66u, 16,         0x00020001u,
++                              48000,       48000 * 4,  0x00100004u, 0x61746164u, bytes};
++    for (std::uint32_t &w : header) w = ps2::le(w);
+     std::fwrite(header, 4, sizeof header / 4, f);
+-    std::fwrite(g_audio.data(), 2, g_audio.size(), f);
++    if constexpr (ps2::kBigEndianHost) {
++        for (const std::int16_t sample : g_audio) {
++            const std::int16_t v = ps2::le(sample);
++            std::fwrite(&v, 2, 1, f);
++        }
++    } else {
++        std::fwrite(g_audio.data(), 2, g_audio.size(), f);
++    }
+     std::fclose(f);
+ }
+ 
+-- 
+2.43.0
+

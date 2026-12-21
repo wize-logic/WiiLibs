@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:40:09 -0500
+Subject: [PATCH] runtime: let a port place the guest's memories
+
+With PS2_GUEST_MEMORY_EXTERNAL the runtime declares the EE's RAM, scratchpad
+and VU memories, the IOP's RAM and the GS's local memory but leaves their
+definitions to the port, so that a console with a second memory bank (the
+Wii's MEM2) can put the 38 MB there. The GS's memory is reached through a
+reference with the array's bound, so sizeof and the code generated for it are
+unchanged. Without the definition nothing changes.
+---
+ runtime/src/gs/gs.cpp   | 8 ++++++++
+ runtime/src/iop/cpu.cpp | 2 ++
+ runtime/src/memory.cpp  | 5 +++++
+ 3 files changed, 15 insertions(+)
+
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index a9c2be0..e32988f 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -30,9 +30,17 @@ std::uint32_t g_setup_generation = 0;
+ 
+ void serve_state(const void *payload);
+ 
++#ifdef PS2_GUEST_MEMORY_EXTERNAL // (ps2/memory.hpp's guest memory placed by the port)
++extern std::uint8_t g_vram[kMemorySize];
++#endif
++
+ namespace {
+ 
++#ifdef PS2_GUEST_MEMORY_EXTERNAL
++std::uint8_t (&g_memory)[kMemorySize] = g_vram;
++#else
+ alignas(64) std::uint8_t g_memory[kMemorySize];
++#endif
+ 
+ std::uint64_t g_pmode, g_smode1, g_smode2, g_srfsh, g_synch1, g_synch2, g_syncv;
+ std::uint64_t g_dispfb[2], g_display[2], g_extbuf, g_extdata, g_extwrite, g_bgcolor;
+diff --git a/runtime/src/iop/cpu.cpp b/runtime/src/iop/cpu.cpp
+index da4b3e4..1e02271 100644
+--- a/runtime/src/iop/cpu.cpp
++++ b/runtime/src/iop/cpu.cpp
+@@ -8,7 +8,9 @@
+ 
+ namespace ps2::iop {
+ 
++#ifndef PS2_GUEST_MEMORY_EXTERNAL // (ps2/memory.hpp's guest memory placed by the port)
+ alignas(64) std::uint8_t g_ram[kRamSize + 16];
++#endif
+ Cpu g_cpu;
+ 
+ namespace {
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index 7a0699c..a95f9e0 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -9,12 +9,17 @@
+ 
+ namespace ps2 {
+ 
++// A port that places the guest's memories itself (a console whose second memory bank holds them)
++// builds with PS2_GUEST_MEMORY_EXTERNAL and defines these, ps2::iop::g_ram and ps2::gs::g_vram,
++// 64-byte aligned and zeroed before boot.
++#ifndef PS2_GUEST_MEMORY_EXTERNAL
+ alignas(64) std::uint8_t g_ram[kRamSize + 64];
+ alignas(64) std::uint8_t g_spr[kScratchpadSize];
+ alignas(64) std::uint8_t g_vu0_code[4096];
+ alignas(64) std::uint8_t g_vu0_mem[4096];
+ alignas(64) std::uint8_t g_vu1_code[16384];
+ alignas(64) std::uint8_t g_vu1_mem[16384];
++#endif
+ 
+ namespace {
+ 
+-- 
+2.43.0
+

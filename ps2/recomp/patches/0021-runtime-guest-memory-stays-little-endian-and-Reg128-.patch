@@ -1,0 +1,309 @@
+From 72bb49b96e023af5f924648c096b70b365037070 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:55:26 -0500
+Subject: [PATCH 21/26] runtime: guest memory stays little-endian and Reg128
+ lanes keep their order on big-endian hosts
+
+---
+ recomp/codegen.cpp                |   4 +-
+ runtime/include/ps2/cpu.hpp       | 102 +++++++++++++++++++++++++++---
+ runtime/include/ps2/generated.hpp |   4 +-
+ runtime/include/ps2/memory.hpp    |  14 +---
+ runtime/include/ps2/mmi.hpp       |  13 +++-
+ runtime/src/memory.cpp            |  12 ++--
+ 6 files changed, 115 insertions(+), 34 deletions(-)
+
+diff --git a/recomp/codegen.cpp b/recomp/codegen.cpp
+index 47079a1..5b7f6f7 100644
+--- a/recomp/codegen.cpp
++++ b/recomp/codegen.cpp
+@@ -748,11 +748,11 @@ private:
+         case Vmtir: line(std::format("vu::set_vi(c.vu0, {}u, {}.w[{}]);", i.ft(), vf(i.fs()), fsf)); break;
+         case Vmfir: line(std::format("vu::mfir(c.vu0, {}u, {}u, {}u);", i.dest(), i.ft(), i.fs())); break;
+         case Vilwr:
+-            line(std::format("{{ std::uint16_t v; __builtin_memcpy(&v, vu0_data() + vu0_addr({}) + 4u * {}u, 2); vu::set_vi(c.vu0, {}u, v); }}",
++            line(std::format("vu::set_vi(c.vu0, {2}u, load<std::uint16_t>(vu0_data() + vu0_addr({0}) + 4u * {1}u));",
+                              vi(i.fs()), std::countl_zero(i.dest() << 28), i.ft()));
+             break;
+         case Viswr:
+-            line(std::format("for (int k = 0; k < 4; ++k) if (vu::lane({}u, k)) {{ const std::uint32_t v = {}; __builtin_memcpy(vu0_data() + vu0_addr({}) + 4u * k, &v, 4); }}",
++            line(std::format("for (int k = 0; k < 4; ++k) if (vu::lane({0}u, k)) store<std::uint32_t>(vu0_data() + vu0_addr({2}) + 4u * k, {1});",
+                              i.dest(), vi(i.ft()), vi(i.fs())));
+             break;
+         case Vrnext:
+diff --git a/runtime/include/ps2/cpu.hpp b/runtime/include/ps2/cpu.hpp
+index bab0b9e..424b78a 100644
+--- a/runtime/include/ps2/cpu.hpp
++++ b/runtime/include/ps2/cpu.hpp
+@@ -1,9 +1,69 @@
+ #pragma once
+ 
++#include <cstddef>
+ #include <cstdint>
++#include <cstring>
++#include <type_traits>
+ 
+ namespace ps2 {
+ 
++// Guest memory is little-endian on every host. On a big-endian host every
++// multi-byte guest access swaps (ps2::load/store, load128/store128), and a
++// Reg128 holds its 16 bytes reversed, so lane i of every width sits at
++// element N-1-i of the host array and each lane's value is native. The member
++// arrays index through that mapping; the vector members see reversed order.
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++inline constexpr bool kBigEndianHost = true;
++#else
++inline constexpr bool kBigEndianHost = false;
++#endif
++
++template <typename T>
++constexpr T bswap(T v) {
++    if constexpr (sizeof(T) == 1) return v;
++    else if constexpr (sizeof(T) == 2) return static_cast<T>(__builtin_bswap16(static_cast<std::uint16_t>(v)));
++    else if constexpr (sizeof(T) == 4) return static_cast<T>(__builtin_bswap32(static_cast<std::uint32_t>(v)));
++    else return static_cast<T>(__builtin_bswap64(static_cast<std::uint64_t>(v)));
++}
++
++// A little-endian integer as the host holds it, and back (the same swap).
++template <typename T>
++constexpr T le(T v) {
++    if constexpr (kBigEndianHost) return bswap(v);
++    else return v;
++}
++
++// A little-endian guest value at p, on any host.
++template <typename T>
++inline T load(const void *p) {
++    static_assert(std::is_integral_v<T>, "guest loads are integers");
++    T v;
++    std::memcpy(&v, p, sizeof v);
++    return le(v);
++}
++
++template <typename T>
++inline void store(void *p, T v) {
++    static_assert(std::is_integral_v<T>, "guest stores are integers");
++    v = le(v);
++    std::memcpy(p, &v, sizeof v);
++}
++
++// The lanes are reached through a reference, not a union member access, so
++// they are may_alias: a write through one width must be seen by a read
++// through another (GCC's union exemption to strict aliasing does not cover
++// accesses through a pointer or reference).
++template <typename T, std::size_t N>
++struct ReversedLanes {
++    typedef T __attribute__((__may_alias__)) Lane;
++    Lane v[N];
++    constexpr Lane &operator[](std::size_t i) { return v[N - 1 - i]; }
++    constexpr const Lane &operator[](std::size_t i) const { return v[N - 1 - i]; }
++};
++
++template <typename T, std::size_t N>
++using Lanes = std::conditional_t<kBigEndianHost, ReversedLanes<T, N>, T[N]>;
++
+ using u8x16 = std::uint8_t __attribute__((vector_size(16)));
+ using s8x16 = std::int8_t __attribute__((vector_size(16)));
+ using u16x8 = std::uint16_t __attribute__((vector_size(16)));
+@@ -15,15 +75,15 @@ using s64x2 = std::int64_t __attribute__((vector_size(16)));
+ using f32x4 = float __attribute__((vector_size(16)));
+ 
+ union alignas(16) Reg128 {
+-    std::uint64_t d[2];
+-    std::int64_t sd[2];
+-    std::uint32_t w[4];
+-    std::int32_t sw[4];
+-    std::uint16_t h[8];
+-    std::int16_t sh[8];
+-    std::uint8_t b[16];
+-    std::int8_t sb[16];
+-    float f[4];
++    Lanes<std::uint64_t, 2> d;
++    Lanes<std::int64_t, 2> sd;
++    Lanes<std::uint32_t, 4> w;
++    Lanes<std::int32_t, 4> sw;
++    Lanes<std::uint16_t, 8> h;
++    Lanes<std::int16_t, 8> sh;
++    Lanes<std::uint8_t, 16> b;
++    Lanes<std::int8_t, 16> sb;
++    Lanes<float, 4> f;
+     u8x16 ub16;
+     s8x16 sb16;
+     u16x8 uh8;
+@@ -35,6 +95,30 @@ union alignas(16) Reg128 {
+     f32x4 f4;
+ };
+ 
++// 16 guest bytes (little-endian, lane 0 first) into a Reg128, and back.
++inline void load128(Reg128 &r, const void *p) {
++    std::memcpy(&r, p, 16);
++    if constexpr (kBigEndianHost) {
++        unsigned char *b = reinterpret_cast<unsigned char *>(&r);
++        for (int i = 0; i < 8; ++i) {
++            const unsigned char t = b[i];
++            b[i] = b[15 - i];
++            b[15 - i] = t;
++        }
++    }
++}
++
++inline void store128(void *p, const Reg128 &r) {
++    if constexpr (kBigEndianHost) {
++        unsigned char t[16];
++        const unsigned char *s = reinterpret_cast<const unsigned char *>(&r);
++        for (int i = 0; i < 16; ++i) t[i] = s[15 - i];
++        std::memcpy(p, t, 16);
++    } else {
++        std::memcpy(p, &r, 16);
++    }
++}
++
+ struct Vu0Regs {
+     Reg128 vf[32];
+     Reg128 acc;
+diff --git a/runtime/include/ps2/generated.hpp b/runtime/include/ps2/generated.hpp
+index 45ff208..7a5016a 100644
+--- a/runtime/include/ps2/generated.hpp
++++ b/runtime/include/ps2/generated.hpp
+@@ -88,14 +88,14 @@ inline std::uint32_t vu0_addr(std::uint32_t vi) { return (vi & 0xFFu) * 16u; }
+ 
+ inline void lqc2_vu(Cpu &c, unsigned dest, unsigned ft, std::uint32_t vi) {
+     Reg128 data;
+-    __builtin_memcpy(&data, vu0_data() + vu0_addr(vi), 16);
++    load128(data, vu0_data() + vu0_addr(vi));
+     vu::apply(c.vu0, dest, ft, [&](int i) { return data.w[i]; });
+ }
+ 
+ inline void sqc2_vu(Cpu &c, unsigned dest, unsigned fs, std::uint32_t vi) {
+     std::uint8_t *p = vu0_data() + vu0_addr(vi);
+     for (int i = 0; i < 4; ++i)
+-        if (vu::lane(dest, i)) __builtin_memcpy(p + i * 4, &c.vu0.vf[fs].w[i], 4);
++        if (vu::lane(dest, i)) store<std::uint32_t>(p + i * 4, c.vu0.vf[fs].w[i]);
+ }
+ 
+ }
+diff --git a/runtime/include/ps2/memory.hpp b/runtime/include/ps2/memory.hpp
+index 6a919d2..20f6069 100644
+--- a/runtime/include/ps2/memory.hpp
++++ b/runtime/include/ps2/memory.hpp
+@@ -44,16 +44,6 @@ inline T *fast(std::uint32_t a) {
+     return nullptr;
+ }
+ 
+-template <typename T>
+-inline T load(const void *p) {
+-    T v;
+-    std::memcpy(&v, p, sizeof v);
+-    return v;
+-}
+-
+-template <typename T>
+-inline void store(void *p, T v) { std::memcpy(p, &v, sizeof v); }
+-
+ inline std::uint8_t ld8(std::uint32_t a) {
+     if (auto *p = fast<std::uint8_t>(a)) return *p;
+     return slow_ld8(a);
+@@ -75,7 +65,7 @@ inline std::uint64_t ld64(std::uint32_t a) {
+ }
+ 
+ inline void ld128(std::uint32_t a, Reg128 &out) {
+-    if (auto *p = fast<std::uint8_t>(a)) { std::memcpy(&out, p, 16); return; }
++    if (auto *p = fast<std::uint8_t>(a)) { load128(out, p); return; }
+     slow_ld128(a, out);
+ }
+ 
+@@ -105,7 +95,7 @@ inline void st64(std::uint32_t a, std::uint64_t v) {
+ 
+ inline void st128(std::uint32_t a, const Reg128 &v) {
+     watched<std::uint32_t>(a, v.w[0]);
+-    if (auto *p = fast<std::uint8_t>(a)) { std::memcpy(p, &v, 16); return; }
++    if (auto *p = fast<std::uint8_t>(a)) { store128(p, v); return; }
+     slow_st128(a, v);
+ }
+ 
+diff --git a/runtime/include/ps2/mmi.hpp b/runtime/include/ps2/mmi.hpp
+index b680549..22d563d 100644
+--- a/runtime/include/ps2/mmi.hpp
++++ b/runtime/include/ps2/mmi.hpp
+@@ -146,10 +146,17 @@ inline void plzcw(Reg128 &d, const Reg128 &s) {
+ 
+ inline void qfsrv(Reg128 &d, const Reg128 &s, const Reg128 &t, std::uint32_t sa) {
+     std::uint8_t bytes[32];
+-    __builtin_memcpy(bytes, &t, 16);
+-    __builtin_memcpy(bytes + 16, &s, 16);
+     Reg128 r;
+-    __builtin_memcpy(&r, bytes + (sa & 15), 16);
++    if constexpr (kBigEndianHost) {
++        // Host bytes run from guest byte 15 down: s:t reversed is s then t.
++        __builtin_memcpy(bytes, &s, 16);
++        __builtin_memcpy(bytes + 16, &t, 16);
++        __builtin_memcpy(&r, bytes + 16 - (sa & 15), 16);
++    } else {
++        __builtin_memcpy(bytes, &t, 16);
++        __builtin_memcpy(bytes + 16, &s, 16);
++        __builtin_memcpy(&r, bytes + (sa & 15), 16);
++    }
+     d = r;
+ }
+ 
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index 7a0699c..04a6194 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -43,7 +43,7 @@ void init_watch() {
+ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
+     const std::uint8_t *at = (a < kRamSize) ? g_ram + a : ((a >> 14) == (kScratchpadBase >> 14) ? g_spr + (a & (kScratchpadSize - 1)) : nullptr);
+     std::uint32_t was = 0;
+-    if (at) std::memcpy(&was, at, 4);
++    if (at) was = load<std::uint32_t>(at);
+     std::fprintf(stderr, "[watch] write %08X = %08X (was %08X) via %s, pc 0x%08X ra 0x%08X\n", a, v, was, via, g_cpu.pc, g_cpu.r[31].w[0]);
+ }
+ 
+@@ -54,7 +54,7 @@ void watch_span(std::uint32_t a, std::uint32_t n, const char *via) {
+     for (std::uint32_t k = s & ~3u; k < e; k += 4) {
+         if (k < g_watch_base || k + 4 > g_watch_end) continue;
+         std::uint32_t v;
+-        std::memcpy(&v, g_ram + k, 4);
++        v = load<std::uint32_t>(g_ram + k);
+         std::fprintf(stderr, "[watch] span from %08X: word %08X = %08X via %s, pc 0x%08X\n", a, k, v, via, g_cpu.pc);
+     }
+ }
+@@ -98,7 +98,7 @@ T read_slow(std::uint32_t a) {
+     const Target t = resolve(a);
+     if (t.host) {
+         T v;
+-        std::memcpy(&v, t.host, sizeof v);
++        v = load<T>(t.host);
+         return v;
+     }
+     if (t.region == Region::Io) {
+@@ -120,7 +120,7 @@ void write_slow(std::uint32_t a, T v) {
+             const std::uint32_t base = t.address & (kRamSize - 1);
+             if (base >= g_watch_base && base < g_watch_end) watch_hit(base, static_cast<std::uint32_t>(v), "store-slow");
+         }
+-        std::memcpy(t.host, &v, sizeof v);
++        store<T>(t.host, v);
+         if (t.region == Region::Vu && (t.address & 0x4000u) == 0) vu::code_changed((t.address >> 15) & 1u);
+         return;
+     }
+@@ -148,7 +148,7 @@ std::uint64_t slow_ld64(std::uint32_t a) { return read_slow<std::uint64_t>(a); }
+ 
+ void slow_ld128(std::uint32_t a, Reg128 &out) {
+     const Target t = resolve(a);
+-    if (t.host) std::memcpy(&out, t.host, 16);
++    if (t.host) load128(out, t.host);
+     else if (t.region == Region::Io) hw::read128(t.address, out);
+     else std::memset(&out, 0, 16);
+ }
+@@ -160,7 +160,7 @@ void slow_st64(std::uint32_t a, std::uint64_t v) { write_slow(a, v); }
+ 
+ void slow_st128(std::uint32_t a, const Reg128 &v) {
+     const Target t = resolve(a);
+-    if (t.host) std::memcpy(t.host, &v, 16);
++    if (t.host) store128(t.host, v);
+     else if (t.region == Region::Io) hw::write128(t.address, v);
+     else unmapped("write128", a);
+ }
+-- 
+2.43.0
+

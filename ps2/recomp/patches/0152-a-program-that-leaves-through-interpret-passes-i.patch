@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 20:56:12 -0500
+Subject: [PATCH] vu: a program that leaves through interpret() passes its flag
+ and Q pipelines on
+
+A compiled program that jumped out of itself (a JR or JALR elsewhere, an instruction it does not compile)
+flushed Q, and the program after it, compiled or interpreted, started fresh pipelines: a CLIP's flags reached
+an FCAND after the jump early and a DIV's Q at once, where one run of the interpreter keeps them in flight.
+The pipelines now go along (vu::pass_pipe, vu::take_pipe); interpreted VU1 code takes them too, and
+PS2_VU_CHECK starts its reference with the pipelines the call started with.
+---
+ recomp/vurecomp.cpp            |  5 +++--
+ runtime/include/ps2/vu_ops.hpp | 14 ++++++++++++++
+ runtime/src/vu_micro.cpp       | 29 ++++++++++++++++++++++++++++-
+ 3 files changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index 692b87f..cdc766a 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -601,7 +601,7 @@ std::string generate(const Program &p, std::string &name) {
+     for (std::uint32_t pc : pcs)
+         for (int reg : upper(word(p.code, pc + 4), kFlagsLive).shadow_reads) shadowed.insert(reg);
+     name = std::format("vu1_{:016X}", p.key);
+-    std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n    FlagPipe fl;\n    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
++    std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n    FlagPipe fl;\n    vu::take_pipe(fl, r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
+                                 name);
+     if (!any_flags && o_guard(p, pcs)) o += "    const bool fu = vu::flags_used(1);\n    (void)fu;\n";
+     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
+@@ -672,9 +672,10 @@ std::string generate(const Program &p, std::string &name) {
+     }
+     o += "    vu::interpret(1, jpc);\n    return;\n}\n\n";
+     if (any_q) {
+-        replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
+         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+     }
++    // what runs on from here (the program at the target, or the interpreter) takes the pipelines as they are
++    replace_all(o, "vu::interpret(", "vu::pass_pipe(fl); vu::interpret(");
+     return local_vi(o);
+ }
+ 
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 27c5be5..8cef8a9 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -605,6 +605,20 @@ struct FlagPipe {
+     }
+ };
+ 
++}
++
++namespace ps2::vu {
++
++// VU1's flag and Q pipelines carried from a program that leaves through interpret() to whatever runs next
++// in the same chain (a compiled program or the interpreter), as one run of the interpreter keeps them.
++void pass_pipe(const vuops::FlagPipe &pipe);
++// The pipelines passed on, else fresh ones from the registers.
++void take_pipe(vuops::FlagPipe &pipe, const Vu0Regs &r);
++
++}
++
++namespace ps2::vuops {
++
+ PS2_VU_INLINE std::uint8_t *qword(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 1023u) * 16u; }
+ PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
+     if (i) r.vi[i] = static_cast<std::uint16_t>(v);
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 6f5e9f9..d43d591 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -896,6 +896,23 @@ bool g_chaining = false;
+ std::int64_t g_chained = -1;
+ std::uint64_t g_last_key = 0;
+ 
++vuops::FlagPipe g_pipe_passed;
++bool g_pipe_pending = false;
++
++void pass_pipe(const vuops::FlagPipe &pipe) {
++    g_pipe_passed = pipe;
++    g_pipe_pending = true;
++}
++
++void take_pipe(vuops::FlagPipe &pipe, const Vu0Regs &r) {
++    if (g_pipe_pending) {
++        pipe = g_pipe_passed;
++        g_pipe_pending = false;
++    } else {
++        pipe.start(r);
++    }
++}
++
+ bool flags_used(int unit) {
+     if (g_scan[unit & 1]) {
+         const Unit u = unit_of(unit & 1);
+@@ -950,6 +967,8 @@ void run_entry(int unit, std::uint32_t pc) {
+                 static std::uint8_t before_mem[16384], run_mem[16384];
+                 const Vu0Regs before = g_vu1;
+                 std::memcpy(before_mem, g_vu1_mem, sizeof before_mem);
++                const bool had_pipe = g_pipe_pending;
++                const vuops::FlagPipe took_pipe = g_pipe_passed;
+                 std::int64_t escape = -1;
+                 const std::uint64_t key = program_key(g_vu1_code, reachable(g_vu1_code, 16383u, pc & 16383u), pc & 16383u);
+                 g_capture = &escape;
+@@ -961,11 +980,18 @@ void run_entry(int unit, std::uint32_t pc) {
+                 std::memcpy(g_vu1_mem, before_mem, sizeof g_vu1_mem);
+                 // The reference is the interpreter loop itself: interpret()
+                 // would only queue the entry while a chain is running.
++                // the reference starts with the pipelines this call started with, not the ones it passed on
++                const bool passed = g_pipe_pending;
++                const vuops::FlagPipe passed_pipe = g_pipe_passed;
++                g_pipe_pending = had_pipe;
++                g_pipe_passed = took_pipe;
+                 checking = true;
+                 g_reference_dry = true;
+                 run_fast(1, pc);
+                 g_reference_dry = false;
+                 checking = false;
++                g_pipe_pending = passed;
++                g_pipe_passed = passed_pipe;
+                 if (escape < 0 && (std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0)) {
+                     if (++mismatches <= 20) {
+                         int vf = -1;
+@@ -1068,7 +1094,8 @@ void run_fast(int n, std::uint32_t address) {
+     const bool flags = g_flags_used[n];
+     Decoded *cache = g_decoded[n];
+     vuops::FlagPipe pipe;
+-    pipe.start(r);
++    if (n == 1) take_pipe(pipe, r);
++    else pipe.start(r);
+     u.pipe = &pipe;
+     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
+     bool ending = false;

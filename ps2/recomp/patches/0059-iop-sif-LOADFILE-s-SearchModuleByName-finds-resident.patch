@@ -1,0 +1,51 @@
+From ec68bd7b0d9c6c7fcbff5a12740bf07c1030568a Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 16:38:38 -0500
+Subject: [PATCH 59/60] iop/sif: LOADFILE's SearchModuleByName finds resident
+ modules
+
+The LOADFILE server answered every SearchModuleByName (#9) with -202, so a
+game that checks for mcserv before sceMcInit never initialised libmc and
+polled sceMcGetInfo (-100) forever. The name sits where a load's path does;
+the reply's first word is the module id.
+---
+ runtime/src/iop/sif.cpp | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/runtime/src/iop/sif.cpp b/runtime/src/iop/sif.cpp
+index 1d45b4e..3acd71f 100644
+--- a/runtime/src/iop/sif.cpp
++++ b/runtime/src/iop/sif.cpp
+@@ -11,6 +11,7 @@
+ #include "ps2/state.hpp"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cstdio>
+ #include <cstring>
+ #include <deque>
+@@ -714,7 +715,20 @@ void install_servers() {
+             return false;
+         }
+         if (method == 0x09) {
+-            store<std::int32_t>(g_ram + ret, -202);
++            // SearchModuleByName: the name sits where a load's path does, and the
++            // id of a resident module (or -202) is the first word of the reply.
++            // Libraries only bind to a server once its module is resident.
++            std::string name;
++            for (std::uint32_t i = 0; i < 248 && g_ram[args + 8 + i]; ++i)
++                name += static_cast<char>(std::tolower(g_ram[args + 8 + i]));
++            std::int32_t id = -202;
++            for (const auto &[module, m] : iop::kernel::modules()) {
++                std::string have = m.name;
++                for (char &ch : have) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++                if (have == name) { id = module; break; }
++            }
++            if (g_options.trace_iop_modules) std::fprintf(stderr, "[loadfile] search %s -> %d\n", name.c_str(), id);
++            store<std::int32_t>(g_ram + ret, id);
+             return true;
+         }
+         if (method == 0xFF) {
+-- 
+2.43.0
+

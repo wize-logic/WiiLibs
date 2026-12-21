@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 16:49:35 -0500
+Subject: [PATCH] spu2: its RAM is allocated at reset, not at static
+ initialisation
+
+A port whose first heap is small (the Wii's 24 MB MEM1, mostly the program) places its own memory
+before the runtime starts; a 2 MB vector built before main takes that heap first. reset() runs at
+boot (iop::hw::reset), and zeroed the RAM already.
+---
+ runtime/src/iop/spu2.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/runtime/src/iop/spu2.cpp b/runtime/src/iop/spu2.cpp
+index 1e9c868..d4177d3 100644
+--- a/runtime/src/iop/spu2.cpp
++++ b/runtime/src/iop/spu2.cpp
+@@ -77,7 +77,9 @@ struct Core {
+ 
+ // SPU2 RAM as native halfwords: the hardware addresses it only in halfwords, so
+ // DMA swaps each one from or to little-endian IOP RAM (dma, feed_input).
+-std::vector<std::uint16_t> g_ram(kRamWords);
++// sized by reset(), not at static initialisation: a port with a small first heap (the Wii's MEM1)
++// can place its memory first
++std::vector<std::uint16_t> g_ram;
+ Core g_cores[2];
+ std::uint32_t g_statx_settling[2] = {};
+ bool g_block_end[2][24][2];
+@@ -524,7 +526,7 @@ void write_global(std::uint32_t off, std::uint32_t value) {
+ 
+ void reset() {
+     kernel::register_job(kernel::kJobSpuTick, [](const kernel::Job &) { tick(); });
+-    std::fill(g_ram.begin(), g_ram.end(), 0);
++    g_ram.assign(kRamWords, 0);
+     for (Core &k : g_cores) k = Core{};
+     std::memset(g_block_end, 0, sizeof g_block_end);
+     g_spdif_out = g_spdif_mode = g_spdif_media = 0;
+-- 
+2.43.0
+

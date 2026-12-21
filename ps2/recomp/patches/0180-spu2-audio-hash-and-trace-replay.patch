@@ -1,0 +1,548 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 19:14:25 -0500
+Subject: [PATCH] spu2: PS2_AUDIO_HASH checks the output, PS2_SPU2_TRACE
+ records windows that replay() runs alone
+
+A hash of every output sample, a line a second, compares two builds or two hosts. A trace window
+holds the SPU2's state at its first tick, little-endian field by field, and every call into it
+(register reads and writes, DMA, ticks) with the IOP RAM each one reads; replay() runs them on the
+SPU2 alone and gives the output's hash, so the mixer can be measured and changed without the game.
+---
+ runtime/src/iop/spu2.cpp | 404 ++++++++++++++++++++++++++++++++++++++-
+ runtime/src/iop/spu2.hpp |  12 ++
+ 2 files changed, 412 insertions(+), 4 deletions(-)
+
+diff --git a/runtime/src/iop/spu2.cpp b/runtime/src/iop/spu2.cpp
+index 3eb9a49..d8a088f 100644
+--- a/runtime/src/iop/spu2.cpp
++++ b/runtime/src/iop/spu2.cpp
+@@ -6,6 +6,7 @@
+ #include "kernel.hpp"
+ 
+ #include "ps2/state.hpp"
++#include "ps2/system.hpp"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -13,6 +14,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <deque>
++#include <string>
+ #include <vector>
+ 
+ namespace ps2::iop::spu2 {
+@@ -96,6 +98,194 @@ std::function<void(const std::int16_t *, std::size_t)> g_sink;
+ std::uint64_t g_next_tick = 0;
+ bool g_tick_pending = false;
+ 
++// ---- PS2_AUDIO_HASH and PS2_SPU2_TRACE: a check of the output and a bench of the mixer ----------
++// PS2_AUDIO_HASH=<file>: FNV-1a of every output sample (its 16 bits, low byte first: the same on
++// either byte order), a line each second of sound. PS2_SPU2_TRACE=<prefix> with
++// PS2_SPU2_TRACE_FRAMES=<a>-<b>[,<c>-<d>...]: for each window, <prefix>.<a>.bin holds the SPU2's
++// state at the first tick of frame a (little-endian, field by field: no struct layout) and then
++// every call into the SPU2 until frame b (register reads and writes, DMA, ticks, with the IOP RAM
++// each one reads), so replay() runs the SPU2 alone on what the game gave it.
++constexpr std::uint32_t kFnvBasis = 2166136261u, kFnvPrime = 16777619u;
++
++[[gnu::noinline]] std::uint32_t fnv_samples(std::uint32_t h, const std::int16_t *s, std::size_t n) {
++    for (std::size_t i = 0; i < n; ++i) {
++        const auto v = static_cast<std::uint16_t>(s[i]);
++        h = (h ^ (v & 0xFFu)) * kFnvPrime;
++        h = (h ^ (v >> 8)) * kFnvPrime;
++    }
++    return h;
++}
++
++struct Bytes {
++    std::vector<std::uint8_t> b;
++    void u8(std::uint32_t v) { b.push_back(static_cast<std::uint8_t>(v)); }
++    void u16(std::uint32_t v) {
++        u8(v);
++        u8(v >> 8);
++    }
++    void u32(std::uint32_t v) {
++        u16(v);
++        u16(v >> 16);
++    }
++    void u64(std::uint64_t v) {
++        u32(static_cast<std::uint32_t>(v));
++        u32(static_cast<std::uint32_t>(v >> 32));
++    }
++};
++
++struct Reader {
++    const std::uint8_t *p, *end;
++    bool bad = false;
++    bool need(std::size_t n) {
++        if (static_cast<std::size_t>(end - p) < n) bad = true;
++        return !bad;
++    }
++    std::uint32_t u8() { return need(1) ? *p++ : 0u; }
++    std::uint32_t u16() {
++        const std::uint32_t lo = u8();
++        return lo | u8() << 8;
++    }
++    std::uint32_t u32() {
++        const std::uint32_t lo = u16();
++        return lo | u16() << 16;
++    }
++    std::uint64_t u64() {
++        const std::uint64_t lo = u32();
++        return lo | static_cast<std::uint64_t>(u32()) << 32;
++    }
++};
++
++struct Window {
++    std::uint64_t from, to;
++};
++
++struct Tracer {
++    bool watch = false;   // tick hands its output to trace_output
++    bool hashing = false; // PS2_AUDIO_HASH
++    bool tracing = false; // PS2_SPU2_TRACE's windows
++    bool replaying = false;
++    std::FILE *hash_file = nullptr;
++    std::uint32_t hash = kFnvBasis;
++    std::uint64_t hash_ticks = 0;
++    std::string prefix;
++    std::vector<Window> windows;
++    std::size_t next_window = 0;
++    std::FILE *file = nullptr; // the window being recorded
++    std::uint64_t to = 0, frame = ~0ull, ticks = 0;
++    std::uint32_t window_hash = kFnvBasis;
++    int depth = 0;
++    Bytes call, pending;
++};
++Tracer g_trace;
++
++void trace_init() {
++    if (const char *path = std::getenv("PS2_AUDIO_HASH"); path && *path) {
++        g_trace.hash_file = std::fopen(path, "w");
++        g_trace.hashing = g_trace.hash_file != nullptr;
++    }
++    const char *prefix = std::getenv("PS2_SPU2_TRACE"), *frames = std::getenv("PS2_SPU2_TRACE_FRAMES");
++    if (prefix && *prefix && frames) {
++        g_trace.prefix = prefix;
++        for (const char *at = frames; *at;) {
++            char *end = nullptr;
++            const unsigned long long a = std::strtoull(at, &end, 10);
++            if (end == at || *end != '-') break;
++            const unsigned long long b = std::strtoull(end + 1, &end, 10);
++            if (b > a) g_trace.windows.push_back(Window{a, b});
++            if (*end != ',') break;
++            at = end + 1;
++        }
++        g_trace.tracing = !g_trace.windows.empty();
++    }
++    g_trace.watch = g_trace.hashing || g_trace.tracing;
++}
++
++void snapshot(Bytes &o);
++
++// A call into the SPU2 from outside (a register access, a DMA, a tick): its record is written after
++// the IOP RAM it read (preload), so that a replay puts that RAM back first.
++struct Call {
++    bool on = false, counted = false;
++    explicit Call(std::uint32_t kind) {
++        if (!g_trace.file) return;
++        counted = true;
++        on = g_trace.depth++ == 0;
++        if (on) g_trace.call.u8(kind);
++    }
++    ~Call() {
++        if (!counted || --g_trace.depth != 0 || !g_trace.file) return;
++        std::fwrite(g_trace.pending.b.data(), 1, g_trace.pending.b.size(), g_trace.file);
++        std::fwrite(g_trace.call.b.data(), 1, g_trace.call.b.size(), g_trace.file);
++        g_trace.pending.b.clear();
++        g_trace.call.b.clear();
++    }
++    Call(const Call &) = delete;
++    Call &operator=(const Call &) = delete;
++};
++
++// the IOP RAM [madr, madr + bytes) a call reads
++void preload(std::uint32_t madr, std::uint32_t bytes) {
++    if (!g_trace.file) return;
++    Bytes &o = g_trace.pending;
++    o.u8('M');
++    o.u32(madr);
++    o.u32(bytes);
++    for (std::uint32_t i = 0; i < bytes; ++i) o.u8(*ram_ptr(madr + i));
++}
++
++void trace_close() {
++    Bytes o;
++    o.u8('E');
++    o.u32(g_trace.window_hash);
++    o.u64(g_trace.ticks);
++    std::fwrite(o.b.data(), 1, o.b.size(), g_trace.file);
++    std::fclose(g_trace.file);
++    g_trace.file = nullptr;
++}
++
++// at the start of a tick: close, open or mark a window
++void trace_tick() {
++    const std::uint64_t f = ps2::frame_count();
++    if (g_trace.file && f >= g_trace.to) trace_close();
++    if (!g_trace.file && g_trace.next_window < g_trace.windows.size() && f >= g_trace.windows[g_trace.next_window].from) {
++        const Window w = g_trace.windows[g_trace.next_window++];
++        if (f >= w.to) return;
++        const std::string path = g_trace.prefix + "." + std::to_string(w.from) + ".bin";
++        g_trace.file = std::fopen(path.c_str(), "wb");
++        if (!g_trace.file) return;
++        Bytes o;
++        for (const char c : std::string("SPU2TRC1")) o.u8(static_cast<std::uint8_t>(c));
++        o.u64(f);
++        snapshot(o);
++        std::fwrite(o.b.data(), 1, o.b.size(), g_trace.file);
++        g_trace.to = w.to;
++        g_trace.frame = ~0ull;
++        g_trace.ticks = 0;
++        g_trace.window_hash = kFnvBasis;
++    }
++    if (g_trace.file && f != g_trace.frame) {
++        g_trace.frame = f;
++        Bytes o;
++        o.u8('F');
++        o.u64(f);
++        std::fwrite(o.b.data(), 1, o.b.size(), g_trace.file);
++    }
++}
++
++void trace_output(const std::int16_t *out, std::size_t samples) {
++    if (g_trace.file || g_trace.replaying) {
++        g_trace.window_hash = fnv_samples(g_trace.window_hash, out, samples);
++        ++g_trace.ticks;
++    }
++    if (g_trace.hashing) {
++        g_trace.hash = fnv_samples(g_trace.hash, out, samples);
++        if (++g_trace.hash_ticks % 1500 == 0) {
++            std::fprintf(g_trace.hash_file, "second %llu out %08x\n", static_cast<unsigned long long>(g_trace.hash_ticks / 1500), g_trace.hash);
++            std::fflush(g_trace.hash_file);
++        }
++    }
++}
++
+ void check_irq(std::uint32_t address, std::uint32_t words) {
+     for (Core &k : g_cores) {
+         if (!(k.attr & 0x40u) || k.irq) continue;
+@@ -218,6 +408,7 @@ void feed_input(int core) {
+         const std::uint32_t chunk = std::min<std::uint32_t>(t.bytes, 1024);
+         const std::uint32_t frames = std::max<std::uint32_t>(chunk / 4, 1);
+         const std::uint8_t *src = ram_ptr(t.madr);
++        preload(t.madr, chunk);
+         for (std::uint32_t i = 0; i < frames; ++i) {
+             std::int16_t l, r;
+             l = le_get<std::int16_t>(src + i * 2);
+@@ -268,6 +459,8 @@ void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
+ 
+ void tick() {
+     const parts::Scope part(parts::kSpu2);
++    if (g_trace.tracing) trace_tick();
++    Call call('T');
+     std::int16_t out[kBatch * 2];
+     std::int32_t sum[2][kBatch][2] = {};
+     std::int16_t rings[2][8][kBatch] = {};
+@@ -335,6 +528,7 @@ void tick() {
+     if (count && ++ticks % 15000 == 0)
+         std::fprintf(stderr, "[spu2] %.1f voices per batch (attack %.1f decay %.1f sustain %.1f release %.1f)\n", static_cast<double>(active) / ticks,
+                      static_cast<double>(phases[1]) / ticks, static_cast<double>(phases[2]) / ticks, static_cast<double>(phases[3]) / ticks, static_cast<double>(phases[4]) / ticks);
++    if (g_trace.watch) trace_output(out, kBatch * 2);
+     if (g_record) g_audio.insert(g_audio.end(), out, out + kBatch * 2);
+     if (g_sink) g_sink(out, kBatch);
+     feed_input(0);
+@@ -534,13 +728,29 @@ void reset() {
+     g_spdif_out = g_spdif_mode = g_spdif_media = 0;
+     g_audio.clear();
+     g_record = std::getenv("PS2_DUMP_AUDIO") != nullptr;
++    // once: an IOP reboot resets the SPU2 again, and the hash goes on
++    static const bool traced = (trace_init(), true);
++    (void)traced;
+     g_next_tick = 0;
+     g_tick_pending = false;
+ }
+ 
+ std::uint16_t *ram() { return g_ram.data(); }
+ 
++std::uint32_t read_impl(std::uint32_t a, unsigned size);
++
+ std::uint32_t read(std::uint32_t a, unsigned size) {
++    Call call('R');
++    const std::uint32_t value = read_impl(a, size);
++    if (call.on) {
++        g_trace.call.u32(a);
++        g_trace.call.u8(size);
++        g_trace.call.u32(value);
++    }
++    return value;
++}
++
++std::uint32_t read_impl(std::uint32_t a, unsigned size) {
+     keep_ticking();
+     const std::uint32_t off = a & 0x7FEu;
+     std::uint32_t value = 0;
+@@ -548,15 +758,27 @@ std::uint32_t read(std::uint32_t a, unsigned size) {
+     else if (off < 0x7B0u) {
+         if (const std::uint16_t *reg = master_reg((off - 0x760u) / 0x28, (off - 0x760u) % 0x28)) value = *reg;
+     } else value = read_global(off);
+-    if (size == 4) value |= read(a + 2, 2) << 16;
++    if (size == 4) value |= read_impl(a + 2, 2) << 16;
+     return value;
+ }
+ 
++void write_impl(std::uint32_t a, std::uint32_t v, unsigned size);
++
+ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
++    Call call('W');
++    if (call.on) {
++        g_trace.call.u32(a);
++        g_trace.call.u32(v);
++        g_trace.call.u8(size);
++    }
++    write_impl(a, v, size);
++}
++
++void write_impl(std::uint32_t a, std::uint32_t v, unsigned size) {
+     keep_ticking();
+     if (size == 4) {
+-        write(a, v & 0xFFFFu, 2);
+-        write(a + 2, v >> 16, 2);
++        write_impl(a, v & 0xFFFFu, 2);
++        write_impl(a + 2, v >> 16, 2);
+         return;
+     }
+     const std::uint32_t off = a & 0x7FEu;
+@@ -568,6 +790,14 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
+ }
+ 
+ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int channel) {
++    Call call('D');
++    if (call.on) {
++        g_trace.call.u8(static_cast<std::uint32_t>(core));
++        g_trace.call.u32(madr);
++        g_trace.call.u32(words);
++        g_trace.call.u8(to_spu ? 1u : 0u);
++        g_trace.call.u32(static_cast<std::uint32_t>(channel));
++    }
+     keep_ticking();
+     Core &k = g_cores[core];
+     if (to_spu && (k.admas & (1u << core))) {
+@@ -577,6 +807,7 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
+     }
+     const std::uint32_t halfwords = words * 2;
+     if (to_spu) check_irq(k.tsa, halfwords);
++    if (to_spu) preload(madr, halfwords * 2);
+     for (std::uint32_t i = 0; i < halfwords; ++i) {
+         std::uint16_t *spu = &g_ram[(k.tsa + i) & kRamMask];
+         std::uint8_t *iop = ram_ptr(madr + i * 2);
+@@ -587,7 +818,11 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
+     if (channel >= 0) kernel::schedule(kernel::now() + 64 + words / 4, kernel::Job{kernel::kJobDmaDone, static_cast<std::uint32_t>(channel)});
+ }
+ 
+-void stop_dma(int core) { g_cores[core].transfers.clear(); }
++void stop_dma(int core) {
++    Call call('S');
++    if (call.on) g_trace.call.u8(static_cast<std::uint32_t>(core));
++    g_cores[core].transfers.clear();
++}
+ 
+ void set_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { g_sink = std::move(sink); }
+ 
+@@ -660,3 +895,164 @@ void state(ps2::state::Stream &s) {
+ }
+ 
+ }
++
++namespace ps2::iop::spu2 {
++
++namespace {
++
++// The SPU2's state for PS2_SPU2_TRACE, field by field, little-endian (a trace made on one host
++// replays on the other); load_snapshot reads it back.
++void snapshot(Bytes &o) {
++    for (std::uint32_t i = 0; i < kRamWords; ++i) o.u16(g_ram[i]);
++    for (const Core &k : g_cores) {
++        for (const Voice &v : k.voices) {
++            o.u16(v.voll), o.u16(v.volr), o.u16(v.pitch), o.u16(v.adsr1), o.u16(v.adsr2);
++            for (const Envelope &e : v.vol) o.u32(static_cast<std::uint32_t>(e.counter)), o.u32(static_cast<std::uint32_t>(e.level));
++            o.u32(v.ssa), o.u32(v.lsax), o.u32(v.next), o.u32(v.block[0]), o.u32(v.block[1]);
++            o.u8(v.lsax_written), o.u8(v.key_on), o.u8(v.end), o.u8(v.phase);
++            o.u32(static_cast<std::uint32_t>(v.env.counter)), o.u32(static_cast<std::uint32_t>(v.env.level));
++            for (const std::int16_t s : v.buffer) o.u16(static_cast<std::uint16_t>(s));
++            o.u32(static_cast<std::uint32_t>(v.s1)), o.u32(static_cast<std::uint32_t>(v.s2)), o.u32(v.position);
++        }
++        o.u16(k.attr), o.u16(k.admas), o.u32(k.irqa), o.u32(k.tsa);
++        for (int s = 0; s < 2; ++s) o.u16(k.mvol[s]), o.u16(k.bvol[s]), o.u16(k.avol[s]), o.u16(k.evol[s]);
++        o.u8(k.irq);
++        for (const auto &f : k.input) o.u16(static_cast<std::uint16_t>(f[0])), o.u16(static_cast<std::uint16_t>(f[1]));
++        o.u32(k.input_read), o.u32(k.input_count);
++        o.u32(static_cast<std::uint32_t>(k.transfers.size()));
++        for (const Transfer &t : k.transfers) o.u32(t.madr), o.u32(t.bytes), o.u32(static_cast<std::uint32_t>(t.channel));
++        for (const std::uint16_t r : k.regs) o.u16(r);
++    }
++    for (int c = 0; c < 2; ++c) {
++        o.u32(g_statx_settling[c]);
++        for (int i = 0; i < 24; ++i) o.u8(g_block_end[c][i][0]), o.u8(g_block_end[c][i][1]);
++    }
++    o.u16(g_spdif_out), o.u16(g_spdif_mode), o.u16(g_spdif_media);
++    o.u64(g_next_tick);
++    o.u8(g_tick_pending);
++}
++
++bool load_snapshot(Reader &in) {
++    for (std::uint32_t i = 0; i < kRamWords; ++i) g_ram[i] = static_cast<std::uint16_t>(in.u16());
++    for (Core &k : g_cores) {
++        for (Voice &v : k.voices) {
++            v.voll = static_cast<std::uint16_t>(in.u16()), v.volr = static_cast<std::uint16_t>(in.u16());
++            v.pitch = static_cast<std::uint16_t>(in.u16()), v.adsr1 = static_cast<std::uint16_t>(in.u16());
++            v.adsr2 = static_cast<std::uint16_t>(in.u16());
++            for (Envelope &e : v.vol) e.counter = static_cast<int>(in.u32()), e.level = static_cast<std::int32_t>(in.u32());
++            v.ssa = in.u32(), v.lsax = in.u32(), v.next = in.u32(), v.block[0] = in.u32(), v.block[1] = in.u32();
++            v.lsax_written = in.u8() != 0, v.key_on = in.u8() != 0, v.end = in.u8() != 0;
++            v.phase = static_cast<Phase>(std::min<std::uint32_t>(in.u8(), kRelease));
++            v.env.counter = static_cast<int>(in.u32()), v.env.level = static_cast<std::int32_t>(in.u32());
++            for (std::int16_t &s : v.buffer) s = static_cast<std::int16_t>(in.u16());
++            v.s1 = static_cast<std::int32_t>(in.u32()), v.s2 = static_cast<std::int32_t>(in.u32()), v.position = in.u32();
++            if ((v.position >> 12) >= 28) return false;
++        }
++        k.attr = static_cast<std::uint16_t>(in.u16()), k.admas = static_cast<std::uint16_t>(in.u16());
++        k.irqa = in.u32() & kRamMask, k.tsa = in.u32() & kRamMask;
++        for (int s = 0; s < 2; ++s) {
++            k.mvol[s] = static_cast<std::uint16_t>(in.u16()), k.bvol[s] = static_cast<std::uint16_t>(in.u16());
++            k.avol[s] = static_cast<std::uint16_t>(in.u16()), k.evol[s] = static_cast<std::uint16_t>(in.u16());
++        }
++        k.irq = in.u8() != 0;
++        for (auto &f : k.input) f[0] = static_cast<std::int16_t>(in.u16()), f[1] = static_cast<std::int16_t>(in.u16());
++        k.input_read = in.u32() % kInputFrames, k.input_count = in.u32();
++        if (k.input_count > kInputFrames) return false;
++        const std::uint32_t transfers = in.u32();
++        if (transfers > 4096 || !in.need(transfers * 12u)) return false;
++        k.transfers.clear();
++        for (std::uint32_t i = 0; i < transfers; ++i) {
++            Transfer t;
++            t.madr = in.u32(), t.bytes = in.u32(), t.channel = static_cast<int>(in.u32());
++            k.transfers.push_back(t);
++        }
++        for (std::uint16_t &r : k.regs) r = static_cast<std::uint16_t>(in.u16());
++    }
++    for (int c = 0; c < 2; ++c) {
++        g_statx_settling[c] = in.u32();
++        for (int i = 0; i < 24; ++i) g_block_end[c][i][0] = in.u8() != 0, g_block_end[c][i][1] = in.u8() != 0;
++    }
++    g_spdif_out = static_cast<std::uint16_t>(in.u16()), g_spdif_mode = static_cast<std::uint16_t>(in.u16());
++    g_spdif_media = static_cast<std::uint16_t>(in.u16());
++    g_next_tick = in.u64();
++    g_tick_pending = in.u8() != 0;
++    return !in.bad;
++}
++
++}
++
++bool replay(const std::uint8_t *data, std::size_t size, std::uint64_t max_frames, ReplayResult &r) {
++    r = ReplayResult{};
++    reset();
++    Reader in{data, data + size};
++    static const char kMagic[] = "SPU2TRC1";
++    for (int i = 0; i < 8; ++i)
++        if (in.u8() != static_cast<std::uint8_t>(kMagic[i])) {
++            r.error = "not an SPU2 trace";
++            return false;
++        }
++    r.first_frame = in.u64();
++    if (!load_snapshot(in)) {
++        r.error = "the state is cut short or out of range";
++        return false;
++    }
++    g_trace.replaying = g_trace.watch = true;
++    g_trace.window_hash = kFnvBasis;
++    g_trace.ticks = 0;
++    bool stop = false;
++    while (!stop && !in.bad && in.p < in.end) {
++        switch (in.u8()) {
++        case 'M': {
++            std::uint32_t madr = in.u32();
++            const std::uint32_t bytes = in.u32();
++            if (bytes > kRamSize || !in.need(bytes)) break;
++            // (a byte at a time: the copy counts as the replay's, not as the SPU2's memcpy)
++            for (std::uint32_t i = 0; i < bytes; ++i) *ram_ptr(madr + i) = *in.p++;
++            break;
++        }
++        case 'W': {
++            const std::uint32_t a = in.u32(), v = in.u32(), s = in.u8();
++            write(a, v, s);
++            break;
++        }
++        case 'R': {
++            const std::uint32_t a = in.u32(), s = in.u8(), v = in.u32();
++            if (read(a, s) != v) ++r.read_mismatches;
++            break;
++        }
++        case 'D': {
++            const int core = static_cast<int>(in.u8() & 1u);
++            const std::uint32_t madr = in.u32(), words = in.u32();
++            const bool to_spu = in.u8() != 0;
++            const int channel = static_cast<int>(in.u32());
++            if (words > kRamSize / 4) {
++                in.bad = true;
++                break;
++            }
++            dma(core, madr, words, to_spu, channel);
++            break;
++        }
++        case 'S': stop_dma(static_cast<int>(in.u8() & 1u)); break;
++        case 'T': tick(); break;
++        case 'F':
++            in.u64();
++            if (r.frames == max_frames) stop = true;
++            else ++r.frames;
++            break;
++        case 'E':
++            r.recorded_hash = in.u32();
++            r.recorded_ticks = in.u64();
++            r.complete = true;
++            stop = true;
++            break;
++        default: in.bad = true; break;
++        }
++    }
++    r.ticks = g_trace.ticks;
++    r.hash = g_trace.window_hash;
++    g_trace.replaying = g_trace.watch = false;
++    if (in.bad) r.error = "a record is cut short or unknown";
++    return !in.bad;
++}
++
++}
+diff --git a/runtime/src/iop/spu2.hpp b/runtime/src/iop/spu2.hpp
+index 2b98dd7..1928177 100644
+--- a/runtime/src/iop/spu2.hpp
++++ b/runtime/src/iop/spu2.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <cstdint>
+ #include <functional>
++#include <string>
+ 
+ namespace ps2::state {
+ class Stream;
+@@ -22,4 +23,15 @@ void dump_audio(const char *path);
+ void dump_voices();
+ void set_sink(std::function<void(const std::int16_t *samples, std::size_t frames)> sink);
+ 
++// Replays a window PS2_SPU2_TRACE recorded (spu2.cpp): the SPU2 reset to the state it holds, then
++// its calls, up to `max_frames` frames of it (0: the state only). Its output's FNV-1a against the
++// one the run recorded shows the replay was the run's.
++struct ReplayResult {
++    std::uint64_t first_frame = 0, frames = 0, ticks = 0, recorded_ticks = 0;
++    std::uint32_t hash = 0, recorded_hash = 0, read_mismatches = 0;
++    bool complete = false; // reached the window's end
++    std::string error;
++};
++bool replay(const std::uint8_t *data, std::size_t size, std::uint64_t max_frames, ReplayResult &result);
++
+ }
+-- 
+2.43.0
+

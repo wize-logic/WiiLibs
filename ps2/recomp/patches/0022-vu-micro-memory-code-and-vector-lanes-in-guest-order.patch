@@ -1,0 +1,250 @@
+From 352d7802ec72531c823a678ee7d8aef92f63f5ce Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:55:27 -0500
+Subject: [PATCH 22/26] vu: micro memory, code and vector lanes in guest order
+ on big-endian hosts
+
+---
+ recomp/vurecomp.cpp            | 24 +++++++++++------------
+ runtime/include/ps2/vu_ops.hpp |  7 +++++++
+ runtime/src/vu_micro.cpp       | 36 +++++++++++++++++-----------------
+ 3 files changed, 37 insertions(+), 30 deletions(-)
+
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index a7e0785..f4a01ea 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -51,15 +51,15 @@ std::string vf(unsigned i, int lane_index) {
+     return std::format("r.vf[{}].w[{}]", i, lane_index);
+ }
+ 
+-std::string vreg(unsigned i) { return i ? std::format("vload(r.vf[{}])", i) : "v4u{0u, 0u, 0u, 0x3F800000u}"; }
++std::string vreg(unsigned i) { return i ? std::format("vload(r.vf[{}])", i) : "vlanes(0u, 0u, 0u, 0x3F800000u)"; }
+ 
+ std::string shadow(int reg) { return reg == kAcc ? "nacc" : std::format("n{}", reg); }
+ std::string raw(int reg) { return reg == kAcc ? "r.acc" : std::format("r.vf[{}]", reg); }
+ 
+ std::string lane_mask(unsigned d) {
+-    std::string mask = "v4u{";
++    std::string mask = "vlanes(";
+     for (int i = 0; i < 4; ++i) mask += std::string(i ? ", " : "") + (lane(d, i) ? "0xFFFFFFFFu" : "0u");
+-    return mask + "}";
++    return mask + ")";
+ }
+ 
+ Upper upper(std::uint32_t hi, bool flags_live) {
+@@ -176,7 +176,7 @@ Upper upper(std::uint32_t hi, bool flags_live) {
+         case Vec: nb = operand(ft); break;
+         case Bc:
+             if (ft) u.shadow_reads.push_back(static_cast<int>(ft));
+-            nb = ft ? std::format("vsplat(n{}[{}])", ft, bc) : std::format("vsplat({})", vf(0, static_cast<int>(bc)));
++            nb = ft ? std::format("vsplat(vlane(n{}, {}))", ft, bc) : std::format("vsplat({})", vf(0, static_cast<int>(bc)));
+             break;
+         case Q: nb = "vfix(vsplat(r.q))"; break;
+         default: nb = "vfix(vsplat(r.i))"; break;
+@@ -265,18 +265,18 @@ Upper upper(std::uint32_t hi, bool flags_live) {
+ }
+ 
+ std::string lanes_copy(unsigned dest, const std::string &to, const std::string &from_qword) {
+-    if (dest == 0xF) return std::format("std::memcpy(&{}, {}, 16); ", to, from_qword);
++    if (dest == 0xF) return std::format("load128({}, {}); ", to, from_qword);
+     std::string s;
+     for (int i = 0; i < 4; ++i)
+-        if (lane(dest, i)) s += std::format("std::memcpy(&{}.w[{}], {} + {}, 4); ", to, i, from_qword, i * 4);
++        if (lane(dest, i)) s += std::format("{}.w[{}] = load<std::uint32_t>({} + {}); ", to, i, from_qword, i * 4);
+     return s;
+ }
+ 
+ std::string lanes_store(unsigned dest, const std::string &qword_expr, const std::string &from) {
+-    if (dest == 0xF) return std::format("std::memcpy({}, &{}, 16); ", qword_expr, from);
++    if (dest == 0xF) return std::format("store128({}, {}); ", qword_expr, from);
+     std::string s;
+     for (int i = 0; i < 4; ++i)
+-        if (lane(dest, i)) s += std::format("std::memcpy({} + {}, &{}.w[{}], 4); ", qword_expr, i * 4, from, i);
++        if (lane(dest, i)) s += std::format("store<std::uint32_t>({} + {}, {}.w[{}]); ", qword_expr, i * 4, from, i);
+     return s;
+ }
+ 
+@@ -361,13 +361,13 @@ Lower lower(std::uint32_t w, std::uint32_t pc) {
+         case 0x3E:
+             for (int i = 0; i < 4; ++i)
+                 if (lane(dest, i)) {
+-                    c = std::format("{{ std::uint16_t v; std::memcpy(&v, qword(mem, r.vi[{}]) + {}, 2); set_vi(r, {}, v); }} ", is, i * 4, it);
++                    c = std::format("set_vi(r, {2}, load<std::uint16_t>(qword(mem, r.vi[{0}]) + {1})); ", is, i * 4, it);
+                     break;
+                 }
+             break;
+         case 0x3F:
+             c = std::format("{{ std::uint8_t *q = qword(mem, r.vi[{}]); const std::uint32_t v = r.vi[{}]; ", is, it);
+-            for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("std::memcpy(q + {}, &v, 4); ", i * 4);
++            for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("store<std::uint32_t>(q + {}, v); ", i * 4);
+             c += "} ";
+             break;
+         case 0x40:
+@@ -411,13 +411,13 @@ Lower lower(std::uint32_t w, std::uint32_t pc) {
+     case 0x04:
+         for (int i = 0; i < 4; ++i)
+             if (lane(dest, i)) {
+-                c = std::format("{{ std::uint16_t v; std::memcpy(&v, qword(mem, r.vi[{}] + {}u) + {}, 2); set_vi(r, {}, v); }} ", is, static_cast<std::uint32_t>(imm11), i * 4, it);
++                c = std::format("set_vi(r, {3}, load<std::uint16_t>(qword(mem, r.vi[{0}] + {1}u) + {2})); ", is, static_cast<std::uint32_t>(imm11), i * 4, it);
+                 break;
+             }
+         break;
+     case 0x05:
+         c = std::format("{{ std::uint8_t *q = qword(mem, r.vi[{}] + {}u); const std::uint32_t v = r.vi[{}]; ", is, static_cast<std::uint32_t>(imm11), it);
+-        for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("std::memcpy(q + {}, &v, 4); ", i * 4);
++        for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("store<std::uint32_t>(q + {}, v); ", i * 4);
+         c += "} ";
+         break;
+     case 0x08: c = std::format("set_vi(r, {}, r.vi[{}] + {}u); ", it, is, imm15); break;
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 4e6cba4..c0418c8 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -394,6 +394,13 @@ PS2_VU_INLINE v4u vload(const Reg128 &r) {
+ }
+ PS2_VU_INLINE void vstore(Reg128 &r, v4u v) { std::memcpy(&r, &v, 16); }
+ PS2_VU_INLINE v4u vsplat(std::uint32_t x) { return v4u{x, x, x, x}; }
++// A vector from guest lanes x, y, z, w, and lane i of one: vload keeps the
++// Reg128's host order, which is reversed on a big-endian host.
++PS2_VU_INLINE v4u vlanes(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t w) {
++    if constexpr (kBigEndianHost) return v4u{w, z, y, x};
++    else return v4u{x, y, z, w};
++}
++PS2_VU_INLINE std::uint32_t vlane(v4u v, int i) { return v[kBigEndianHost ? 3 - i : i]; }
+ PS2_VU_INLINE v4i vmin_i(v4i a, v4i b) {
+ #if defined(__clang__)
+     return __builtin_elementwise_min(a, b);
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index e83b8c9..c8f1731 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -417,8 +417,8 @@ void scan_flags(int unit, const std::uint8_t *code, std::uint32_t size) {
+     bool used = false;
+     for (std::uint32_t pc = 0; pc < size && !used; pc += 8) {
+         std::uint32_t lo, hi;
+-        std::memcpy(&lo, code + pc, 4);
+-        std::memcpy(&hi, code + pc + 4, 4);
++        lo = load<std::uint32_t>(code + pc);
++        hi = load<std::uint32_t>(code + pc + 4);
+         if (hi & 0x80000000u) continue;
+         switch (lo >> 25) {
+         case 0x14: case 0x15: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: used = true; break;
+@@ -468,8 +468,8 @@ void xgkick(Unit &u, std::uint32_t address) {
+     bool done = false;
+     while (!done && count < u.data_qwords) {
+         Reg128 tag;
+-        std::memcpy(&tag, qword(u, q), 16);
+-        std::memcpy(buffer + count * 16, &tag, 16);
++        load128(tag, qword(u, q));
++        std::memcpy(buffer + count * 16, qword(u, q), 16);
+         ++q;
+         ++count;
+         const std::uint32_t nloop = static_cast<std::uint32_t>(tag.d[0]) & 0x7FFFu;
+@@ -540,26 +540,26 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool
+         case 0x31: if (ft) { const Reg128 s = r.vf[fs]; for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = s.w[(i + 1) & 3]; } break;
+         case 0x34: {
+             const std::uint8_t *q = qword(u, r.vi[is]);
+-            if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(&r.vf[ft].w[i], q + i * 4, 4);
++            if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = load<std::uint32_t>(q + i * 4);
+             store_vi(r, is, r.vi[is] + 1u);
+             break;
+         }
+         case 0x35: {
+             std::uint8_t *q = qword(u, r.vi[it]);
+-            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
++            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) store<std::uint32_t>(q + i * 4, r.vf[fs].w[i]);
+             store_vi(r, it, r.vi[it] + 1u);
+             break;
+         }
+         case 0x36: {
+             store_vi(r, is, r.vi[is] - 1u);
+             const std::uint8_t *q = qword(u, r.vi[is]);
+-            if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(&r.vf[ft].w[i], q + i * 4, 4);
++            if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = load<std::uint32_t>(q + i * 4);
+             break;
+         }
+         case 0x37: {
+             store_vi(r, it, r.vi[it] - 1u);
+             std::uint8_t *q = qword(u, r.vi[it]);
+-            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
++            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) store<std::uint32_t>(q + i * 4, r.vf[fs].w[i]);
+             break;
+         }
+         case 0x38: {
+@@ -588,7 +588,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool
+             for (int i = 0; i < 4; ++i)
+                 if (dest & (8u >> i)) {
+                     std::uint16_t v;
+-                    std::memcpy(&v, q + i * 4, 2);
++                    v = load<std::uint16_t>(q + i * 4);
+                     store_vi(r, it, v);
+                     break;
+                 }
+@@ -597,7 +597,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool
+         case 0x3F: {
+             std::uint8_t *q = qword(u, r.vi[is]);
+             const std::uint32_t v = r.vi[it];
+-            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &v, 4);
++            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) store<std::uint32_t>(q + i * 4, v);
+             break;
+         }
+         case 0x40:
+@@ -641,12 +641,12 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool
+     switch (w >> 25) {
+     case 0x00: {
+         const std::uint8_t *q = qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
+-        if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(&r.vf[ft].w[i], q + i * 4, 4);
++        if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = load<std::uint32_t>(q + i * 4);
+         break;
+     }
+     case 0x01: {
+         std::uint8_t *q = qword(u, r.vi[it] + static_cast<std::uint32_t>(imm11));
+-        for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
++        for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) store<std::uint32_t>(q + i * 4, r.vf[fs].w[i]);
+         break;
+     }
+     case 0x04: {
+@@ -654,7 +654,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool
+         for (int i = 0; i < 4; ++i)
+             if (dest & (8u >> i)) {
+                 std::uint16_t v;
+-                std::memcpy(&v, q + i * 4, 2);
++                v = load<std::uint16_t>(q + i * 4);
+                 store_vi(r, it, v);
+                 break;
+             }
+@@ -663,7 +663,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool
+     case 0x05: {
+         std::uint8_t *q = qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
+         const std::uint32_t v = r.vi[it];
+-        for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &v, 4);
++        for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) store<std::uint32_t>(q + i * 4, v);
+         break;
+     }
+     case 0x08: store_vi(r, it, r.vi[is] + (((w >> 10) & 0x7800u) | (w & 0x7FFu))); break;
+@@ -1072,8 +1072,8 @@ void run_fast(int n, std::uint32_t address) {
+     BranchView view;
+     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps, ++total) {
+         std::uint32_t lo, hi;
+-        std::memcpy(&lo, u.code + pc, 4);
+-        std::memcpy(&hi, u.code + pc + 4, 4);
++        lo = load<std::uint32_t>(u.code + pc);
++        hi = load<std::uint32_t>(u.code + pc + 4);
+         Decoded &d = cache[pc >> 3];
+         if (!d.valid || d.lo != lo || d.hi != hi) {
+             d = decode_upper(lo, hi);
+@@ -1148,8 +1148,8 @@ void run(int n, std::uint32_t address) {
+     BranchView view;
+     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps) {
+         std::uint32_t lo, hi;
+-        std::memcpy(&lo, u.code + pc, 4);
+-        std::memcpy(&hi, u.code + pc + 4, 4);
++        lo = load<std::uint32_t>(u.code + pc);
++        hi = load<std::uint32_t>(u.code + pc + 4);
+         const std::uint32_t current = pc;
+         pc = npc;
+         npc = (npc + 8u) & u.code_mask;
+-- 
+2.43.0
+

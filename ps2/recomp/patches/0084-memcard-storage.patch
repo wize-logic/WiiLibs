@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 17:00:49 -0500
+Subject: [PATCH] runtime: keep the memory card through a MemcardStorage opener
+ (default: the image in memory, as before)
+
+ps2::set_memcard_opener lets a host keep slot 1's card where it likes: a MemcardStorage reads and
+writes the raw image (PCSX2's .ps2 layout) and is flushed once the game has gone quiet after a
+write. A host short of memory keeps the card in its file behind a small cache instead of holding the
+8.25 MB image. Without an opener the card is the whole image in memory, read from memcard_path at
+reset and rewritten whole on flush, as before.
+---
+ runtime/include/ps2/memcard.hpp | 35 ++++++++++++++++++
+ runtime/src/iop/sio2.cpp        | 65 +++++++++++++++++++++++++--------
+ 2 files changed, 85 insertions(+), 15 deletions(-)
+ create mode 100644 runtime/include/ps2/memcard.hpp
+
+diff --git a/runtime/include/ps2/memcard.hpp b/runtime/include/ps2/memcard.hpp
+new file mode 100644
+index 0000000..082df6c
+--- /dev/null
++++ b/runtime/include/ps2/memcard.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++
++namespace ps2 {
++
++// A memory card's raw image as PCSX2 keeps it in a .ps2 file: 0x4000 pages of 512 data bytes and 16
++// ECC bytes, erased in blocks of 16 pages (8.25 MB).
++inline constexpr std::uint32_t kMemcardPageBytes = 528, kMemcardPages = 0x4000, kMemcardBlockPages = 16;
++inline constexpr std::size_t kMemcardBytes = static_cast<std::size_t>(kMemcardPageBytes) * kMemcardPages;
++
++// Where a card's bytes live. Offsets and sizes stay inside the image (the SIO2 code clamps them).
++class MemcardStorage {
++public:
++    virtual ~MemcardStorage() = default;
++    virtual void read(std::size_t offset, void *out, std::size_t size) = 0;
++    virtual void write(std::size_t offset, const void *in, std::size_t size) = 0;
++    // Called once the game has gone quiet after writing: makes the writes durable. False when it
++    // could not (the card stays in the slot).
++    virtual bool flush() = 0;
++};
++
++// Opens the card at `path` (g_options.memcard_path) for slot 1; nullptr leaves the slot empty.
++using MemcardOpener = std::function<std::unique_ptr<MemcardStorage>(const std::string &path)>;
++
++// Replaces how the card is kept (a host short of memory keeps it in its file with a small cache).
++// An empty opener restores the default: the whole image in memory, read from `path` at reset (a
++// missing file is a new, unformatted card) and written back whole on flush. Set it before boot.
++void set_memcard_opener(MemcardOpener opener);
++
++}
+diff --git a/runtime/src/iop/sio2.cpp b/runtime/src/iop/sio2.cpp
+index aff8342..0b03bc9 100644
+--- a/runtime/src/iop/sio2.cpp
++++ b/runtime/src/iop/sio2.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "hw.hpp"
+ #include "iop.hpp"
++#include "ps2/memcard.hpp"
+ #include "ps2/system.hpp"
+ 
+ #include "ps2/state.hpp"
+@@ -13,6 +14,7 @@
+ #include <cstring>
+ #include <deque>
+ #include <fstream>
++#include <memory>
+ #include <vector>
+ 
+ namespace ps2::iop::sio2 {
+@@ -44,12 +46,38 @@ struct Dma {
+     std::uint32_t madr = 0, block_words = 0, blocks = 0;
+ };
+ 
+-constexpr std::uint32_t kPageBytes = 528, kPages = 0x4000, kBlockPages = 16;
+-constexpr std::size_t kCardBytes = static_cast<std::size_t>(kPageBytes) * kPages;
++constexpr std::uint32_t kPageBytes = kMemcardPageBytes, kPages = kMemcardPages, kBlockPages = kMemcardBlockPages;
++constexpr std::size_t kCardBytes = kMemcardBytes;
++
++// The default storage: the whole image in memory, the file rewritten whole on flush.
++class ImageCard final : public MemcardStorage {
++public:
++    explicit ImageCard(std::string path) : path_(std::move(path)) {
++        data_.assign(kCardBytes, 0xFF);
++        std::ifstream in(path_, std::ios::binary);
++        if (in) in.read(reinterpret_cast<char *>(data_.data()), static_cast<std::streamsize>(kCardBytes));
++        std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", path_.c_str(), in ? "" : " (new, unformatted)");
++    }
++    void read(std::size_t offset, void *out, std::size_t size) override { std::memcpy(out, data_.data() + offset, size); }
++    void write(std::size_t offset, const void *in, std::size_t size) override { std::memcpy(data_.data() + offset, in, size); }
++    bool flush() override {
++        std::ofstream out(path_, std::ios::binary | std::ios::trunc);
++        if (out) out.write(reinterpret_cast<const char *>(data_.data()), static_cast<std::streamsize>(data_.size()));
++        if (!out) return false;
++        out.close();
++        return static_cast<bool>(out);
++    }
++
++private:
++    std::string path_;
++    std::vector<std::uint8_t> data_;
++};
++
++MemcardOpener g_opener;
+ 
+ struct Card {
+     bool present = false;
+-    std::vector<std::uint8_t> data;
++    std::unique_ptr<MemcardStorage> store;
+     std::size_t address = 0;
+     std::uint8_t term = 0x55;
+     bool dirty = false;
+@@ -174,11 +202,8 @@ std::uint8_t xor_of(const std::uint8_t *p, std::size_t n) {
+ 
+ void load_card() {
+     if (g_card.present || g_options.memcard_path.empty()) return;
+-    g_card.data.assign(kCardBytes, 0xFF);
+-    std::ifstream in(g_options.memcard_path, std::ios::binary);
+-    if (in) in.read(reinterpret_cast<char *>(g_card.data.data()), static_cast<std::streamsize>(kCardBytes));
+-    g_card.present = true;
+-    std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", g_options.memcard_path.c_str(), in ? "" : " (new, unformatted)");
++    g_card.store = g_opener ? g_opener(g_options.memcard_path) : std::make_unique<ImageCard>(g_options.memcard_path);
++    g_card.present = g_card.store != nullptr;
+ }
+ 
+ void memory_card(std::size_t at, std::uint32_t out_size) {
+@@ -226,7 +251,9 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
+         break;
+     case 0x42: {
+         const std::size_t len = in.size() > 2 ? in[2] : 0;
+-        for (std::size_t i = 0; i < len && 3 + i < in.size() && c.address < kCardBytes; ++i) c.data[c.address++] = in[3 + i];
++        const std::size_t count = std::min({len, in.size() > 3 ? in.size() - 3 : 0, kCardBytes - std::min(c.address, kCardBytes)});
++        if (count) c.store->write(c.address, in.data() + 3, count);
++        c.address += count;
+         c.dirty = true;
+         c.quiet = 0;
+         ack(2);
+@@ -237,8 +264,12 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
+         std::uint8_t sum = 0;
+         put(2, 0x00);
+         put(3, 0x2B);
++        std::uint8_t got[256];
++        const std::size_t count = std::min(len, kCardBytes - std::min(c.address, kCardBytes));
++        if (count) c.store->read(c.address, got, count);
++        c.address += count;
+         for (std::size_t i = 0; i < len; ++i) {
+-            const std::uint8_t v = c.address < kCardBytes ? c.data[c.address++] : 0xFF;
++            const std::uint8_t v = i < count ? got[i] : 0xFF;
+             sum ^= v;
+             put(4 + i, v);
+         }
+@@ -248,7 +279,8 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
+     }
+     case 0x82: {
+         const std::size_t block = c.address / (static_cast<std::size_t>(kPageBytes) * kBlockPages) * kPageBytes * kBlockPages;
+-        std::fill_n(c.data.begin() + static_cast<std::ptrdiff_t>(block), std::min<std::size_t>(kPageBytes * kBlockPages, kCardBytes - block), 0xFF);
++        static const std::vector<std::uint8_t> erased(static_cast<std::size_t>(kPageBytes) * kBlockPages, 0xFF);
++        c.store->write(block, erased.data(), std::min(erased.size(), kCardBytes - block));
+         c.dirty = true;
+         c.quiet = 0;
+         ack(2);
+@@ -334,13 +366,10 @@ void flush_cards() {
+     Card &c = g_card;
+     if (!c.dirty || ++c.quiet < 50) return;
+     c.dirty = false;
+-    std::ofstream out(g_options.memcard_path, std::ios::binary | std::ios::trunc);
+-    if (out) out.write(reinterpret_cast<const char *>(c.data.data()), static_cast<std::streamsize>(c.data.size()));
+-    if (!out) {
++    if (!c.store->flush()) {
+         std::fprintf(stderr, "[mc] cannot write %s\n", g_options.memcard_path.c_str());
+         return;
+     }
+-    out.close();
+     if (g_options.on_memcard_saved) g_options.on_memcard_saved();
+ }
+ 
+@@ -419,6 +448,12 @@ std::uint16_t rumble(int pad) { return pad >= 0 && pad < 2 ? g_feel[pad].rumble.
+ 
+ }
+ 
++namespace ps2 {
++
++void set_memcard_opener(MemcardOpener opener) { iop::sio2::g_opener = std::move(opener); }
++
++}
++
+ namespace ps2::iop::sio2 {
+ 
+ void state(ps2::state::Stream &s) {

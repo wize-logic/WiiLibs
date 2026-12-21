@@ -1,0 +1,745 @@
+{
+ "schema": 1,
+ "comment": [
+  "Policy for following ps2-web-recomp (ps2/tools/ps2recomp_sync.py; ps2/recomp/SYNC.md).",
+  "areas: the first matching glob files a changed upstream path under a research area (one brief, one reviewer each).",
+  "rules: the first matching glob says what WiiLibs does with an upstream path:",
+  "  vendored  copied pristine to ps2/recomp/<path>",
+  "  patched   vendored, and a patch in ps2/recomp/patches/ changes it (applied in the build tree)",
+  "  port      WiiLibs has (or plans: status planned) its own code derived from it; listed in wl",
+  "  concept   read for facts and ideas only; nothing copied (licence notes say why for some)",
+  "  ignore    not relevant to WiiLibs",
+  "wl: the WiiLibs files that depend on it (a brief lists them); wl_tests: the ctest names that cover it.",
+  "Vendored is not built: the wgpu renderer (runtime/src/gs/gpu), host/window.cpp and host/web.cpp are vendored so the copy",
+  "stays whole and re-syncable, and ps2/CMakeLists.txt does not compile them (no wgpu, no SDL, no browser on the Wii).",
+  "Globs: * stays within a path component, ** crosses them."
+ ],
+ "upstream": {
+  "name": "ps2-web-recomp",
+  "url": "https://github.com/snuri00/ps2-web-recomp",
+  "branch": "main",
+  "license": "MIT"
+ },
+ "vendor_dir": "ps2/recomp",
+ "areas": [
+  {
+   "path": "LICENSE*",
+   "area": "meta"
+  },
+  {
+   "path": "**/NOTICE",
+   "area": "meta"
+  },
+  {
+   "path": "NOTICE",
+   "area": "meta"
+  },
+  {
+   "path": "README.md",
+   "area": "docs"
+  },
+  {
+   "path": "docs/**",
+   "area": "docs"
+  },
+  {
+   "path": "tests/README.md",
+   "area": "docs"
+  },
+  {
+   "path": "web/**",
+   "area": "web"
+  },
+  {
+   "path": "host/web.cpp",
+   "area": "web"
+  },
+  {
+   "path": "runtime/src/vu_jit_web.*",
+   "area": "web"
+  },
+  {
+   "path": "CMakeLists.txt",
+   "area": "build"
+  },
+  {
+   "path": "cmake/**",
+   "area": "build"
+  },
+  {
+   "path": ".gitignore",
+   "area": "build"
+  },
+  {
+   "path": "recomp/vurecomp.cpp",
+   "area": "vu"
+  },
+  {
+   "path": "recomp/vujit_dump.cpp",
+   "area": "vu"
+  },
+  {
+   "path": "recomp/**",
+   "area": "recomp"
+  },
+  {
+   "path": "runtime/include/ps2/vu*.hpp",
+   "area": "vu"
+  },
+  {
+   "path": "runtime/src/vu_*",
+   "area": "vu"
+  },
+  {
+   "path": "runtime/include/ps2/memory.hpp",
+   "area": "memory"
+  },
+  {
+   "path": "runtime/src/memory.cpp",
+   "area": "memory"
+  },
+  {
+   "path": "runtime/src/dispatch.cpp",
+   "area": "memory"
+  },
+  {
+   "path": "runtime/include/**",
+   "area": "runtime-abi"
+  },
+  {
+   "path": "runtime/src/kernel.*",
+   "area": "kernel"
+  },
+  {
+   "path": "runtime/src/system.cpp",
+   "area": "kernel"
+  },
+  {
+   "path": "runtime/src/cop.cpp",
+   "area": "kernel"
+  },
+  {
+   "path": "runtime/src/hw.*",
+   "area": "kernel"
+  },
+  {
+   "path": "runtime/src/disc.cpp",
+   "area": "iop"
+  },
+  {
+   "path": "runtime/src/iop/**",
+   "area": "iop"
+  },
+  {
+   "path": "runtime/src/gs/gpu/**",
+   "area": "gpu"
+  },
+  {
+   "path": "runtime/src/gs/**",
+   "area": "gs"
+  },
+  {
+   "path": "runtime/src/dmac.*",
+   "area": "dma"
+  },
+  {
+   "path": "runtime/src/vif.*",
+   "area": "dma"
+  },
+  {
+   "path": "runtime/src/ipu/**",
+   "area": "ipu"
+  },
+  {
+   "path": "host/**",
+   "area": "host"
+  },
+  {
+   "path": "scripts/**",
+   "area": "tools"
+  },
+  {
+   "path": "tests/**",
+   "area": "tests"
+  }
+ ],
+ "rules": [
+  {
+   "upstream": "host/main.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/cmake/Ps2Title.cmake",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch"
+   ],
+   "notes": "the headless runner (built per title by Ps2Title.cmake); the Wii host's main (ps2/host/wii, add it to wl when it lands) follows its setup"
+  },
+  {
+   "upstream": "recomp/analysis.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0055-eerecomp-pointers-in-code-window-images-seed-the-pro.patch"
+   ]
+  },
+  {
+   "upstream": "recomp/analysis.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0055-eerecomp-pointers-in-code-window-images-seed-the-pro.patch"
+   ]
+  },
+  {
+   "upstream": "recomp/codegen.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0021-runtime-guest-memory-stays-little-endian-and-Reg128-.patch",
+    "ps2/recomp/patches/0085-compact-unit-tables.patch"
+   ]
+  },
+  {
+   "upstream": "recomp/main.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0053-eerecomp-direct-calls-between-code-window-images-see.patch",
+    "ps2/recomp/patches/0055-eerecomp-pointers-in-code-window-images-seed-the-pro.patch",
+    "ps2/recomp/patches/0062-eerecomp-pointers-in-the-executable-s-data-seed-code.patch"
+   ]
+  },
+  {
+   "upstream": "recomp/vurecomp.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0022-vu-micro-memory-code-and-vector-lanes-in-guest-order.patch",
+    "ps2/recomp/patches/0150-an-instruction-whose-mac-is-dead-still-adds-its.patch",
+    "ps2/recomp/patches/0151-a-jr-to-a-return-address-of-the-program-continue.patch",
+    "ps2/recomp/patches/0152-a-program-that-leaves-through-interpret-passes-i.patch",
+    "ps2/recomp/patches/0153-q-reads-stalls-and-q-latencies-near-code-outside.patch",
+    "ps2/recomp/patches/0155-the-micro-code-s-analyses-read-its-words-in-gues.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/cpu.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0021-runtime-guest-memory-stays-little-endian-and-Reg128-.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/disc.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0100-disc-source.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/fpu.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0061-vu-MAX-and-MINI-compare-bits-as-sign-magnitude-integ.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/generated.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0021-runtime-guest-memory-stays-little-endian-and-Reg128-.patch",
+    "ps2/recomp/patches/0085-compact-unit-tables.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/memory.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0021-runtime-guest-memory-stays-little-endian-and-Reg128-.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/mmi.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0021-runtime-guest-memory-stays-little-endian-and-Reg128-.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/state.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/system.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/host/wii/main_wii.cpp",
+    "ps2/recomp/patches/0081-load-elf-from-memory.patch",
+    "ps2/recomp/patches/0110-on-frame-hook.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ],
+   "notes": "0081: load_elf from memory"
+  },
+  {
+   "upstream": "runtime/include/ps2/vu.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0061-vu-MAX-and-MINI-compare-bits-as-sign-magnitude-integ.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/include/ps2/vu_ops.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0020-runtime-vu_ops-build-with-GCC-no-clang-only-elementw.patch",
+    "ps2/recomp/patches/0022-vu-micro-memory-code-and-vector-lanes-in-guest-order.patch",
+    "ps2/recomp/patches/0061-vu-MAX-and-MINI-compare-bits-as-sign-magnitude-integ.patch",
+    "ps2/recomp/patches/0150-an-instruction-whose-mac-is-dead-still-adds-its.patch",
+    "ps2/recomp/patches/0152-a-program-that-leaves-through-interpret-passes-i.patch",
+    "ps2/recomp/patches/0153-q-reads-stalls-and-q-latencies-near-code-outside.patch",
+    "ps2/recomp/patches/0154-vfix-tells-a-normal-float-from-a-denormal-by-its.patch",
+    "ps2/recomp/patches/0155-the-micro-code-s-analyses-read-its-words-in-gues.patch"
+   ],
+   "notes": "0001: GCC has no __builtin_elementwise_min / __builtin_reduce_or"
+  },
+  {
+   "upstream": "runtime/src/disc.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0025-system-disc-the-ELF-loader-ISO-directory-and-RAM-dum.patch",
+    "ps2/recomp/patches/0100-disc-source.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/dispatch.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0085-compact-unit-tables.patch"
+   ],
+   "notes": "0085: entry masks and check runs"
+  },
+  {
+   "upstream": "runtime/src/dmac.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0023-dmac-vif-gif-gs-ipu-little-endian-tags-packets-and-G.patch",
+    "ps2/recomp/patches/0060-dmac-vif-a-DMA-tag-sent-with-TTE-gives-the-VIF-its-u.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/gs/gif.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0023-dmac-vif-gif-gs-ipu-little-endian-tags-packets-and-G.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/gs/gs.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/host/wii/guest_mem_wii.c",
+    "ps2/recomp/patches/0023-dmac-vif-gif-gs-ipu-little-endian-tags-packets-and-G.patch",
+    "ps2/recomp/patches/0080-guest-memory-placement.patch",
+    "ps2/recomp/patches/0130-gs-raster-sprites-and-triangles-in-the-common-states.patch",
+    "ps2/recomp/patches/0131-gs-the-display-read-out-finds-a-line-s-pages-and-swi.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ],
+   "notes": "0080: the GS's memory placed by the port"
+  },
+  {
+   "upstream": "runtime/src/gs/gs.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0130-gs-raster-sprites-and-triangles-in-the-common-states.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/gs/queue.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0082-single-thread-build.patch"
+   ],
+   "notes": "0082: PS2_SINGLE_THREAD, no thread_local (devkitPPC has no usable TLS)"
+  },
+  {
+   "upstream": "runtime/src/gs/raster.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0130-gs-raster-sprites-and-triangles-in-the-common-states.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/gs/raster.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0130-gs-raster-sprites-and-triangles-in-the-common-states.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/hw.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0023-dmac-vif-gif-gs-ipu-little-endian-tags-packets-and-G.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/iop/cpu.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/host/wii/guest_mem_wii.c",
+    "ps2/recomp/patches/0080-guest-memory-placement.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch"
+   ],
+   "notes": "0080: the IOP's RAM placed by the port"
+  },
+  {
+   "upstream": "runtime/src/iop/hw.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0024-iop-little-endian-RAM-IRX-images-SIF-packets-and-SPU.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/iop/iop.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0024-iop-little-endian-RAM-IRX-images-SIF-packets-and-SPU.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/iop/kernel.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0024-iop-little-endian-RAM-IRX-images-SIF-packets-and-SPU.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/iop/kernel.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/iop/libs.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0058-iop-modload-SetModuleFlags-30-answers-success.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/iop/sif.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0024-iop-little-endian-RAM-IRX-images-SIF-packets-and-SPU.patch",
+    "ps2/recomp/patches/0056-iop-sif-sceSifGetNextRequest-and-sceSifExecRequest-a.patch",
+    "ps2/recomp/patches/0059-iop-sif-LOADFILE-s-SearchModuleByName-finds-resident.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/iop/sio2.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/host/wii/memcard_source.cpp",
+    "ps2/recomp/patches/0084-memcard-storage.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ],
+   "notes": "0084: the card through a MemcardStorage opener"
+  },
+  {
+   "upstream": "runtime/src/iop/spu2.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/host/audio/spu2_bench.cpp",
+    "ps2/recomp/patches/0024-iop-little-endian-RAM-IRX-images-SIF-packets-and-SPU.patch",
+    "ps2/recomp/patches/0083-spu2-ram-at-reset.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch",
+    "ps2/recomp/patches/0180-spu2-audio-hash-and-trace-replay.patch",
+    "ps2/recomp/patches/0181-spu2-mixing-costs-less.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ],
+   "notes": "0180: PS2_AUDIO_HASH, PS2_SPU2_TRACE and replay(); 0181: the mixer's batch cheaper, the same output"
+  },
+  {
+   "upstream": "runtime/src/iop/spu2.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/host/audio/spu2_bench.cpp",
+    "ps2/recomp/patches/0180-spu2-audio-hash-and-trace-replay.patch"
+   ],
+   "notes": "0180: replay() and its result"
+  },
+  {
+   "upstream": "runtime/src/ipu/ipu.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0023-dmac-vif-gif-gs-ipu-little-endian-tags-packets-and-G.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/kernel.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/memory.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/host/wii/guest_mem_wii.c",
+    "ps2/recomp/patches/0021-runtime-guest-memory-stays-little-endian-and-Reg128-.patch",
+    "ps2/recomp/patches/0080-guest-memory-placement.patch"
+   ],
+   "notes": "0080: PS2_GUEST_MEMORY_EXTERNAL, the Wii places the guest's memories in MEM2"
+  },
+  {
+   "upstream": "runtime/src/system.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/host/wii/main_wii.cpp",
+    "ps2/recomp/patches/0025-system-disc-the-ELF-loader-ISO-directory-and-RAM-dum.patch",
+    "ps2/recomp/patches/0050-runtime-load_elf-clears-every-segment-s-zero-tail-be.patch",
+    "ps2/recomp/patches/0060-dmac-vif-a-DMA-tag-sent-with-TTE-gives-the-VIF-its-u.patch",
+    "ps2/recomp/patches/0081-load-elf-from-memory.patch",
+    "ps2/recomp/patches/0082-single-thread-build.patch",
+    "ps2/recomp/patches/0110-on-frame-hook.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch",
+    "ps2/recomp/patches/0190-a-state-file-is-little-endian-and-written-field.patch"
+   ],
+   "notes": "0081: load_elf from memory, its program headers bounded; 0082: no render or VU thread in a one-thread build"
+  },
+  {
+   "upstream": "runtime/src/vif.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0023-dmac-vif-gif-gs-ipu-little-endian-tags-packets-and-G.patch",
+    "ps2/recomp/patches/0060-dmac-vif-a-DMA-tag-sent-with-TTE-gives-the-VIF-its-u.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/vif.hpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0060-dmac-vif-a-DMA-tag-sent-with-TTE-gives-the-VIF-its-u.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/vu_jit.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0061-vu-MAX-and-MINI-compare-bits-as-sign-magnitude-integ.patch"
+   ]
+  },
+  {
+   "upstream": "runtime/src/vu_micro.cpp",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0022-vu-micro-memory-code-and-vector-lanes-in-guest-order.patch",
+    "ps2/recomp/patches/0061-vu-MAX-and-MINI-compare-bits-as-sign-magnitude-integ.patch",
+    "ps2/recomp/patches/0140-time-per-component-of-the-machine-through-a-cloc.patch",
+    "ps2/recomp/patches/0150-an-instruction-whose-mac-is-dead-still-adds-its.patch",
+    "ps2/recomp/patches/0152-a-program-that-leaves-through-interpret-passes-i.patch",
+    "ps2/recomp/patches/0153-q-reads-stalls-and-q-latencies-near-code-outside.patch"
+   ]
+  },
+  {
+   "upstream": "scripts/port.sh",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0051-scripts-capture-code-the-game-loads-outside-its-ELF-.patch",
+    "ps2/tools/ps2_recomp.py"
+   ],
+   "notes": "ps2_recomp.py does its job with WiiLibs' tools; follow new steps there"
+  },
+  {
+   "upstream": "scripts/windows.py",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0051-scripts-capture-code-the-game-loads-outside-its-ELF-.patch",
+    "ps2/recomp/patches/0052-scripts-a-loaded-image-takes-the-program-s-data-up-t.patch",
+    "ps2/recomp/patches/0054-scripts-a-window-image-grows-past-its-cap-when-the-g.patch",
+    "ps2/recomp/patches/0057-scripts-a-window-image-grown-once-is-captured-whole-.patch",
+    "ps2/tools/ps2_recomp.py"
+   ]
+  },
+  {
+   "upstream": "tests/README.md",
+   "kind": "patched",
+   "wl": [
+    "ps2/recomp/patches/0026-tests-a-synthetic-program-to-compare-little-and-big-.patch"
+   ]
+  },
+  {
+   "upstream": "docs/media/**",
+   "kind": "ignore",
+   "notes": "demo videos and images"
+  },
+  {
+   "upstream": "web/**",
+   "kind": "ignore",
+   "notes": "the browser build's page; WiiLibs builds no web target"
+  },
+  {
+   "upstream": "LICENSE",
+   "kind": "vendored",
+   "wl": [
+    "ps2/recomp/NOTICE"
+   ]
+  },
+  {
+   "upstream": "runtime/src/ipu/NOTICE",
+   "kind": "vendored",
+   "wl": [
+    "ps2/recomp/NOTICE"
+   ],
+   "license": "BSD-2-Clause (Play!)",
+   "notes": "Play!'s notice for the IPU's VLC tables (tables.hpp); keep it with them"
+  },
+  {
+   "upstream": "runtime/src/ipu/tables.hpp",
+   "kind": "vendored",
+   "license": "BSD-2-Clause (Play!)",
+   "notes": "adapted from Play!: its notice is runtime/src/ipu/NOTICE and ps2/recomp/NOTICE"
+  },
+  {
+   "upstream": "README.md",
+   "kind": "vendored",
+   "wl": [
+    "ps2/README.md"
+   ]
+  },
+  {
+   "upstream": ".gitignore",
+   "kind": "vendored"
+  },
+  {
+   "upstream": "CMakeLists.txt",
+   "kind": "vendored",
+   "wl": [
+    "ps2/CMakeLists.txt",
+    "ps2/cmake/Ps2Title.cmake"
+   ],
+   "notes": "not used by WiiLibs' build: ps2/CMakeLists.txt names the targets (ps2_eerecomp, ps2_vurecomp, wl_ps2rt) and globs runtime/src; a new tool or host file must be added there"
+  },
+  {
+   "upstream": "cmake/embed.cmake",
+   "kind": "vendored",
+   "notes": "embeds the wgpu shaders; not built"
+  },
+  {
+   "upstream": "recomp/vujit_dump.cpp",
+   "kind": "vendored",
+   "notes": "a debugging tool for the VU JIT; not built"
+  },
+  {
+   "upstream": "recomp/**",
+   "kind": "vendored",
+   "wl": [
+    "ps2/CMakeLists.txt",
+    "ps2/tools/ps2_recomp.py"
+   ],
+   "wl_tests": [
+    "ps2_smoke",
+    "ps2_upstream_tests"
+   ]
+  },
+  {
+   "upstream": "runtime/src/gs/gpu/**",
+   "kind": "vendored",
+   "notes": "the wgpu GPU renderer: vendored, not built (wl_ps2rt uses the software GS)"
+  },
+  {
+   "upstream": "runtime/**",
+   "kind": "vendored",
+   "wl": [
+    "ps2/CMakeLists.txt"
+   ],
+   "wl_tests": [
+    "ps2_smoke"
+   ]
+  },
+  {
+   "upstream": "host/profile.*",
+   "kind": "vendored",
+   "wl": [
+    "ps2/cmake/Ps2Title.cmake"
+   ],
+   "notes": "the sampling profiler, x86-64 Linux runners only"
+  },
+  {
+   "upstream": "host/window.*",
+   "kind": "vendored",
+   "notes": "the SDL window: vendored, not built (headless runners only)"
+  },
+  {
+   "upstream": "host/web.cpp",
+   "kind": "vendored",
+   "notes": "the browser's main: vendored, not built"
+  },
+  {
+   "upstream": "scripts/disc.py",
+   "kind": "vendored",
+   "wl": [
+    "ps2/tools/ps2_recomp.py"
+   ]
+  },
+  {
+   "upstream": "scripts/pnach.py",
+   "kind": "vendored",
+   "wl": [
+    "ps2/tools/ps2_recomp.py"
+   ]
+  },
+  {
+   "upstream": "scripts/gt4_core.py",
+   "kind": "vendored",
+   "wl": [
+    "ps2/tools/ps2_recomp.py"
+   ]
+  },
+  {
+   "upstream": "scripts/build_web.sh",
+   "kind": "vendored",
+   "notes": "the browser build: not used"
+  },
+  {
+   "upstream": "scripts/serve.py",
+   "kind": "vendored",
+   "notes": "serves the browser build: not used"
+  },
+  {
+   "upstream": "scripts/fetch_wgpu.sh",
+   "kind": "vendored",
+   "notes": "downloads wgpu-native: not used"
+  },
+  {
+   "upstream": "scripts/**",
+   "kind": "vendored"
+  },
+  {
+   "upstream": "tests/**",
+   "kind": "vendored",
+   "wl": [
+    "ps2/tests/CMakeLists.txt"
+   ],
+   "wl_tests": [
+    "ps2_upstream_tests"
+   ]
+  }
+ ]
+}

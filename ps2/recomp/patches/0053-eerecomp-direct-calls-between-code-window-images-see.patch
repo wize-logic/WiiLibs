@@ -1,0 +1,53 @@
+From 7f75ea12ce735e42beab6668ee679f3f69ffcd58 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:45:41 -0500
+Subject: [PATCH 53/58] eerecomp: direct calls between code window images seed
+ the image called
+
+A window whose contents are captured as more than one image calls from one into the other with jal; those targets were found one exploring round at a time.
+---
+ recomp/main.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/recomp/main.cpp b/recomp/main.cpp
+index 52faafe..bf0e033 100644
+--- a/recomp/main.cpp
++++ b/recomp/main.cpp
+@@ -221,6 +221,9 @@ int main(int argc, char **argv) {
+         std::map<std::uint32_t, std::vector<std::pair<std::string, std::vector<std::pair<std::uint32_t, std::uint32_t>>>>> code_signatures;
+         std::set<std::string> representatives;
+         std::set<std::uint32_t> called_out;
++        // Direct calls from one image into another (a window spread over
++        // several captured images) are entry points of the image called.
++        std::set<std::uint32_t> cross_targets;
+         for (const Snr2Module &o : overlays) {
+             if (!window_seeds.count(o.base)) window_seeds[o.base] = window_entries(image, program, o.base, o.size);
+             if (const auto it = entries.modules.find(o.name); it != entries.modules.end())
+@@ -231,6 +234,13 @@ int main(int argc, char **argv) {
+             std::vector<std::uint32_t> seeds = window_seeds[o.base];
+             for (const std::uint32_t entry : window_tokens[o.base]) seeds.push_back(o.base + entry);
+             const Program signature_program = analyse(candidate, seeds, {});
++            for (std::uint32_t pc = o.base; pc < o.base + o.size; pc += 4) {
++                if (!signature_program.is_code(pc)) continue;
++                const Insn i = decode(*candidate.word(pc), pc);
++                const Flow f = flow(i.op);
++                const std::uint32_t t = i.jump_target();
++                if ((f == Flow::Jump || f == Flow::Call) && t - o.base >= o.size) cross_targets.insert(t);
++            }
+             std::vector<std::pair<std::uint32_t, std::uint32_t>> signature;
+             for (std::uint32_t at = 0; at + 4 <= o.size; at += 4)
+                 if (signature_program.is_code(o.base + at)) {
+@@ -249,6 +259,10 @@ int main(int argc, char **argv) {
+             if (const auto it = entries.modules.find(o.name); it != entries.modules.end())
+                 for (const std::uint32_t entry : it->second) window_offsets[variant_of[o.name]].insert(entry);
+         }
++        for (const Snr2Module &o : overlays)
++            for (const std::uint32_t t : cross_targets)
++                if (t - o.base < o.size && std::find(window_seeds[o.base].begin(), window_seeds[o.base].end(), t) == window_seeds[o.base].end())
++                    window_seeds[o.base].push_back(t);
+         for (const Snr2Module &o : overlays) {
+             if (!representatives.count(o.name)) continue;
+             images.push_back(Image::raw(o.base, o.bytes, {0, o.size}));
+-- 
+2.43.0
+

@@ -1,0 +1,62 @@
+From 54a93343eb9cd7ab8f852ed63b085c3dec6a6b9f Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:55:35 -0500
+Subject: [PATCH 25/26] system, disc: the ELF loader, ISO directory and RAM
+ dump are little-endian on every host
+
+---
+ runtime/src/disc.cpp   |  5 ++---
+ runtime/src/system.cpp | 14 +++++++++++---
+ 2 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/runtime/src/disc.cpp b/runtime/src/disc.cpp
+index 4491f35..1787a19 100644
+--- a/runtime/src/disc.cpp
++++ b/runtime/src/disc.cpp
+@@ -18,9 +18,8 @@ std::uint32_t g_layer1 = 0;
+ std::map<std::string, Entry> g_index;
+ 
+ std::uint32_t u32(const std::uint8_t *p) {
+-    std::uint32_t v;
+-    std::memcpy(&v, p, 4);
+-    return v;
++    return static_cast<std::uint32_t>(p[0]) | static_cast<std::uint32_t>(p[1]) << 8 | static_cast<std::uint32_t>(p[2]) << 16 |
++           static_cast<std::uint32_t>(p[3]) << 24;
+ }
+ 
+ std::string upper(std::string s) {
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 86f8ca9..96dc9bc 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -370,8 +370,8 @@ bool load_elf(const std::string &path, std::uint32_t &entry) {
+     if (!file) return false;
+     const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(file), {}};
+     if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0) return false;
+-    const auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, data.data() + o, 4); return v; };
+-    const auto u16 = [&](std::size_t o) { std::uint16_t v; std::memcpy(&v, data.data() + o, 2); return v; };
++    const auto u32 = [&](std::size_t o) { return load<std::uint32_t>(data.data() + o); };
++    const auto u16 = [&](std::size_t o) { return load<std::uint16_t>(data.data() + o); };
+     entry = u32(24);
+     const std::uint32_t phoff = u32(28);
+     for (std::uint32_t i = 0; i < u16(44); ++i) {
+@@ -481,7 +481,15 @@ int run() {
+         if (std::FILE *f = std::fopen(path, "wb")) {
+             std::fwrite(g_ram, 1, kRamSize, f);
+             std::fwrite(iop::ram_ptr(0), 1, iop::kRamSize, f);
+-            std::fwrite(iop::spu2::ram(), 2, 1u << 20, f);
++            if constexpr (kBigEndianHost) {
++                // SPU2 RAM is host halfwords; the dump is little-endian like the rest.
++                for (std::uint32_t i = 0; i < (1u << 20); ++i) {
++                    const std::uint16_t h = le(iop::spu2::ram()[i]);
++                    std::fwrite(&h, 2, 1, f);
++                }
++            } else {
++                std::fwrite(iop::spu2::ram(), 2, 1u << 20, f);
++            }
+             std::fclose(f);
+         }
+     }
+-- 
+2.43.0
+

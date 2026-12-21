@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 17:09:00 -0500
+Subject: [PATCH] eerecomp: entry tables as 16-word masks with counts,
+ code-window checks as words and runs (a third of the size)
+
+A unit's entries table held a 16-bit id for every code word, almost all zero; it is now one word
+per 16 code words, a mask of the entry points and the number before them, read with entry_of
+(ids count from 1 in address order, as assign_ids makes them). A module's checks held an offset
+beside every checked word; they are now the words alone and the runs of consecutive words they
+sit in, so loaded_at walks the runs and the spot check finds its word's offset from the run the
+module's last spot check was in. The words checked, their order and the spot-check cursor are
+unchanged, so the same image is served at the same moments. For Tekken 5 the tables go from
+5.4 MB to 2.3 MB (checks 4.2 to 2.15 MB, entries 1.2 to 0.15 MB).
+---
+ recomp/codegen.cpp                | 44 +++++++++++++++++++++++------
+ runtime/include/ps2/generated.hpp | 22 ++++++++++++++-
+ runtime/src/dispatch.cpp          | 47 ++++++++++++++++++++++++++-----
+ 3 files changed, 96 insertions(+), 17 deletions(-)
+
+diff --git a/recomp/codegen.cpp b/recomp/codegen.cpp
+index 5b7f6f7..3f503a1 100644
+--- a/recomp/codegen.cpp
++++ b/recomp/codegen.cpp
+@@ -184,10 +184,22 @@ private:
+ 
+         out_.str({});
+         out_ << "#include \"units.hpp\"\n\nnamespace gen {\n\nusing namespace ps2;\n\n";
+-        out_ << "const std::uint16_t " << table_name(u) << "[" << (layout_.size() / 4) << "] = {";
+-        std::vector<std::uint16_t> dense(layout_.size() / 4, 0);
+-        for (const auto &[a, id] : ids_[u]) dense[(a - base_) >> 2] = id;
+-        for (std::size_t k = 0; k < dense.size(); ++k) out_ << (k % 32 ? " " : "\n    ") << dense[k] << ",";
++        // the entry points as entry_of reads them: per 16 code words, a mask of
++        // the entries and the count before them (ids are in address order)
++        std::vector<std::uint32_t> groups((layout_.size() / 4 + 15) / 16, 0);
++        std::uint32_t rank = 0;
++        for (const auto &[a, id] : ids_[u]) {
++            if (id != ++rank) throw std::runtime_error(std::format("entry ids of unit {:04X} not in address order", u));
++            groups[(a - base_) >> 6] |= 1u << (((a - base_) >> 2) & 15u);
++        }
++        rank = 0;
++        for (std::uint32_t &g : groups) {
++            const auto here = static_cast<std::uint32_t>(std::popcount(g));
++            g |= rank << 16;
++            rank += here;
++        }
++        out_ << "const std::uint32_t " << table_name(u) << "[" << groups.size() << "] = {";
++        for (std::size_t k = 0; k < groups.size(); ++k) out_ << (k % 8 ? " " : "\n    ") << hex(groups[k]) << ",";
+         out_ << "\n};\n\n";
+         out_ << "void " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
+         if (relocatable_) out_ << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
+@@ -354,7 +366,7 @@ private:
+             if (i.rs() == 31) {
+                 line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; return; }}", w(31), slot));
+             } else {
+-                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
++                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = entry_of({}, t - {}); if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
+                                  w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_)));
+             }
+             break;
+@@ -799,7 +811,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
+         for (const UnitRow &r : rows) {
+             unit_names.push_back(r.function);
+             header << "void " << r.function << "(ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
+-            header << "extern const std::uint16_t " << r.table << "[];\n";
++            header << "extern const std::uint32_t " << r.table << "[];\n";
+         }
+         table << "const ps2::UnitInfo " << (t.relocatable || t.fixed_module ? t.prefix + "units" : "kUnits") << "[] = {\n";
+         for (const UnitRow &r : rows)
+@@ -809,10 +821,24 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
+             main_units = rows.size();
+             continue;
+         }
++        // the checked words, then where they are: runs of consecutive words
++        // (an offset, the index of the run's first word)
++        std::vector<std::uint32_t> runs;
++        for (std::size_t k = 0; k < t.checks.size(); ++k) {
++            if (k && t.checks[k].first <= t.checks[k - 1].first) throw std::runtime_error(std::format("{}: checks not in address order", t.name));
++            if (!k || t.checks[k].first != t.checks[k - 1].first + 4) {
++                runs.push_back(t.checks[k].first);
++                runs.push_back(static_cast<std::uint32_t>(k));
++            }
++        }
+         table << "const std::uint32_t " << t.prefix << "checks[] = {";
+-        for (const auto &[at, value] : t.checks) table << std::format("{}, {}, ", hex(at), hex(value));
+-        table << "};\n\n";
+-        modules << std::format("    {{\"{}\", {}, {}, {}checks, {}u, {}units, {}u}},\n", t.name, hex(t.fixed_base), hex(t.size), t.prefix, t.checks.size(), t.prefix, rows.size());
++        for (std::size_t k = 0; k < t.checks.size(); ++k) table << (k % 8 ? " " : "\n    ") << hex(t.checks[k].second) << ",";
++        table << "\n};\n\n";
++        table << "const std::uint32_t " << t.prefix << "check_runs[] = {";
++        for (std::size_t k = 0; k < runs.size(); k += 2) table << (k % 8 ? " " : "\n    ") << hex(runs[k]) << ", " << runs[k + 1] << "u,";
++        table << "\n};\n\n";
++        modules << std::format("    {{\"{}\", {}, {}, {}checks, {}u, {}check_runs, {}u, {}units, {}u}},\n", t.name, hex(t.fixed_base), hex(t.size),
++                               t.prefix, t.checks.size(), t.prefix, runs.size() / 2, t.prefix, rows.size());
+         ++module_count;
+     }
+     header << "}\n";
+diff --git a/runtime/include/ps2/generated.hpp b/runtime/include/ps2/generated.hpp
+index 7a5016a..ca80411 100644
+--- a/runtime/include/ps2/generated.hpp
++++ b/runtime/include/ps2/generated.hpp
+@@ -18,9 +18,24 @@ struct UnitInfo {
+     std::uint32_t base;
+     std::uint32_t size;
+     UnitFn function;
+-    const std::uint16_t *entries;
++    // The unit's entry points, one word per 16 code words: the low 16 bits mark
++    // the words that are entries, the high 16 count the entries before them.
++    // Entry ids count from 1 in address order (entry_of).
++    const std::uint32_t *entries;
+ };
+ 
++// The entry id of the code word at byte `offset` in a unit, 0 for none.
++inline std::uint32_t entry_of(const std::uint32_t *entries, std::uint32_t offset) {
++    const std::uint32_t word = offset >> 2, group = entries[word >> 4], bit = 1u << (word & 15u);
++    if (!(group & bit)) return 0;
++    std::uint32_t x = group & (bit - 1u);
++    x = x - ((x >> 1) & 0x5555u);
++    x = (x & 0x3333u) + ((x >> 2) & 0x3333u);
++    x = (x + (x >> 4)) & 0x0F0Fu;
++    x = (x + (x >> 8)) & 0x1Fu;
++    return (group >> 16) + x + 1u;
++}
++
+ struct ModuleInfo {
+     const char *name;
+     // Zero for relocatable modules, which are found in memory by their header.
+@@ -29,8 +44,13 @@ struct ModuleInfo {
+     // whether it is the one in place now.
+     std::uint32_t fixed_base;
+     std::uint32_t size;
++    // The words the image holds where it is checked, in address order, and
++    // where they are: runs of consecutive words, each an offset and the index
++    // of its first check.
+     const std::uint32_t *checks;
+     std::uint32_t check_count;
++    const std::uint32_t *check_runs;
++    std::uint32_t check_run_count;
+     const UnitInfo *units;
+     std::uint32_t count;
+ };
+diff --git a/runtime/src/dispatch.cpp b/runtime/src/dispatch.cpp
+index fe6d8b7..6d34b9e 100644
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -38,11 +38,42 @@ bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
+     } else if (ld32(base + (ld32(base) == kXffMagic ? 0x14u : 0x2Cu)) != m.size) {
+         return false;
+     }
+-    for (std::uint32_t k = 0; k < m.check_count; ++k)
+-        if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) return false;
++    for (std::uint32_t r = 0; r < m.check_run_count; ++r) {
++        const std::uint32_t at = base + m.check_runs[2 * r], first = m.check_runs[2 * r + 1];
++        const std::uint32_t end = r + 1 < m.check_run_count ? m.check_runs[2 * r + 3] : m.check_count;
++        for (std::uint32_t k = first; k < end; ++k)
++            if (ld32(at + 4 * (k - first)) != m.checks[k]) return false;
++    }
+     return true;
+ }
+ 
++// The run each module's last spot check was in: the next check is in it or
++// soon after, as the cursor only grows (but for its wrap).
++std::vector<std::uint32_t> g_spot_run;
++
++// The offset of check `k` of module `m`, the n-th module.
++std::uint32_t check_offset(const ModuleInfo &m, std::uint32_t n, std::uint32_t k) {
++    std::uint32_t r = g_spot_run[n];
++    const auto first = [&](std::uint32_t run) { return run < m.check_run_count ? m.check_runs[2 * run + 1] : m.check_count; };
++    if (first(r) > k) r = 0;
++    while (first(r + 1) <= k) {
++        // far ahead: a binary search over the runs that follow
++        if (first(r + 8) <= k) {
++            std::uint32_t lo = r + 8, hi = m.check_run_count;
++            while (hi - lo > 1) {
++                const std::uint32_t mid = lo + (hi - lo) / 2;
++                if (first(mid) <= k) lo = mid;
++                else hi = mid;
++            }
++            r = lo;
++            break;
++        }
++        ++r;
++    }
++    g_spot_run[n] = r;
++    return m.check_runs[2 * r] + 4 * (k - m.check_runs[2 * r + 1]);
++}
++
+ // The word a call checks turns with each call, so every translated code word
+ // is proven again within check_count calls: one word per call keeps calls
+ // cheap while even a one word change of the image is caught in time.
+@@ -53,7 +84,8 @@ const Instance *in_place(const Instance &i) {
+     if (full || !i.module->fixed_base) return loaded_at(*i.module, i.base) ? &i : nullptr;
+     if (!i.module->check_count) return &i;
+     const std::uint32_t c = g_spot_cursor++ % i.module->check_count;
+-    return ld32(i.base + i.module->checks[2 * c]) == i.module->checks[2 * c + 1] ? &i : nullptr;
++    const auto n = static_cast<std::uint32_t>(i.module - g_modules);
++    return ld32(i.base + check_offset(*i.module, n, c)) == i.module->checks[c] ? &i : nullptr;
+ }
+ 
+ Instance make_instance(std::uint32_t base, const ModuleInfo *m) {
+@@ -133,15 +165,16 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
+     g_modules = modules;
+     g_module_count = count;
+     g_instances.clear();
++    g_spot_run.assign(count, 0);
+     for (std::uint32_t k = 0; k < count; ++k) g_module_span = std::max(g_module_span, modules[k].size);
+ }
+ 
+ bool has_code(std::uint32_t pc) {
+     const UnitInfo *u = unit_for(pc);
+-    if (u && u->entries[(pc - u->base) >> 2] != 0) return true;
++    if (u && entry_of(u->entries, pc - u->base) != 0) return true;
+     const Instance *m = instance_for(pc);
+     const UnitInfo *mu = m ? module_unit(*m->module, pc - m->base) : nullptr;
+-    return mu && mu->entries[(pc - m->base - mu->base) >> 2] != 0;
++    return mu && entry_of(mu->entries, pc - m->base - mu->base) != 0;
+ }
+ 
+ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
+@@ -149,12 +182,12 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
+     if (pc & kUnwind) return;
+     if (pc == kHandlerReturn || pc == kIdle) return;
+     const UnitInfo *u = unit_for(pc);
+-    const std::uint16_t id = u ? u->entries[(pc - u->base) >> 2] : 0;
++    const std::uint32_t id = u ? entry_of(u->entries, pc - u->base) : 0;
+     if (!id) {
+         if (const Instance *m = instance_for(pc)) {
+             const std::uint32_t base = m->base;
+             const UnitInfo *mu = module_unit(*m->module, pc - base);
+-            const std::uint16_t entry = mu ? mu->entries[(pc - base - mu->base) >> 2] : 0;
++            const std::uint32_t entry = mu ? entry_of(mu->entries, pc - base - mu->base) : 0;
+             if (entry) {
+                 c.base = base;
+                 mu->function(c, entry, depth);

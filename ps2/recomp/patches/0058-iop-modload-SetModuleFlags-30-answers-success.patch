@@ -1,0 +1,27 @@
+From f34acc0ca745994a4372c6717010c7811786016c Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 16:15:07 -0500
+Subject: [PATCH 58/58] iop/modload: SetModuleFlags (#30) answers success
+
+A sound driver marks itself with it at start; nothing in the runtime unloads modules.
+---
+ runtime/src/iop/libs.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/runtime/src/iop/libs.cpp b/runtime/src/iop/libs.cpp
+index 68bc21b..5f6227f 100644
+--- a/runtime/src/iop/libs.cpp
++++ b/runtime/src/iop/libs.cpp
+@@ -1037,6 +1037,9 @@ void install_modload() {
+         c.r[2] = static_cast<std::uint32_t>(id < 0 ? kErrorIllegalObject : id);
+     });
+     def("modload", 13, "SetCheckKelfPathCallback", [](Cpu &c) { c.r[2] = 0; });
++    // SetModuleFlags(id, flags): marks a module removable or not; nothing here
++    // unloads modules, so it only answers success.
++    def("modload", 30, "SetModuleFlags", [](Cpu &c) { c.r[2] = 0; });
+     def("modload", 16, "GetModuleIdList", [](Cpu &c) {
+         std::uint32_t n = 0;
+         for (const auto &[id, m] : modules()) {
+-- 
+2.43.0
+

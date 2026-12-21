@@ -1,0 +1,109 @@
+From 7d4f48f90f233f114868f09b810ea5418d30b35d Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:38:35 -0500
+Subject: [PATCH 51/58] scripts: capture code the game loads outside its ELF
+ segments as a window image
+
+A boot stub that reads and unpacks the real program and jumps to it leaves misses outside every segment, which entries alone cannot fix. windows.py capture now takes the dumped image around such a miss, bounded by the file-backed segments and the declared windows, and port.sh always passes the overlays folder.
+---
+ scripts/port.sh    |  6 +++---
+ scripts/windows.py | 44 ++++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 43 insertions(+), 7 deletions(-)
+
+diff --git a/scripts/port.sh b/scripts/port.sh
+index 6370a3a..e07e2dc 100755
+--- a/scripts/port.sh
++++ b/scripts/port.sh
+@@ -102,10 +102,10 @@ if grep -qE 'SNR2|xff2' "$elf"; then
+   python3 -I "$here/disc.py" modules "$iso" "$game/modules"
+   modules=(--modules "$game/modules")
+ fi
+-overlays=()
++# Images of code windows, and of code the game loads outside its segments,
++# are captured from the exploring runs' RAM dumps.
++overlays=(--overlays "$game/overlays")
+ if windows=$(python3 -I "$here/windows.py" list "$elf") && [ -n "$windows" ]; then
+-  mkdir -p "$game/overlays"
+-  overlays=(--overlays "$game/overlays")
+   echo "code windows the game rewrites: $(echo "$windows" | tr '\n' ' ')"
+ fi
+ 
+diff --git a/scripts/windows.py b/scripts/windows.py
+index 542fc09..3cf2b40 100644
+--- a/scripts/windows.py
++++ b/scripts/windows.py
+@@ -4,7 +4,9 @@
+ An executable LOAD segment with no file contents is a code window: the game
+ unpacks a different image into it as it goes, so no single translation of the
+ area can be right. The recompiler instead takes one module per image of the
+-window, and the runtime picks the image in place by its check words.
++window, and the runtime picks the image in place by its check words. Code the
++game loads where the ELF has no segment at all (a boot stub that reads and
++unpacks the real program) is treated the same way, as a window around a miss.
+ 
+   windows.py list <elf>              print "base size" per window, one per line
+   windows.py capture <elf> <dump> <dir> [<misses file>]
+@@ -12,7 +14,9 @@ window, and the runtime picks the image in place by its check words.
+                                      the RAM dump to <dir>/<base>_<crc>.bin,
+                                      and rewrite plain entry misses inside a
+                                      window as <base>_<crc>:<offset>, naming
+-                                     the image the dump holds
++                                     the image the dump holds; a miss
++                                     outside every segment and window
++                                     captures the loaded image around it
+ 
+ The RAM dump is the one the runner writes with PS2_DUMP, so at a halt it holds
+ exactly the image the game was running when it called the missing entry.
+@@ -56,6 +60,36 @@ def extent(dump, base, cap=0x40000):
+     return size or UNIT
+ 
+ 
++def loaded(elf, dump, spans, tokens, cap=0x800000):
++    # Code the game loads outside every segment (a boot stub that reads and
++    # unpacks the real program, then jumps to it) is an image of a window the
++    # ELF does not declare. Around each miss there, the image reaches over the
++    # non-empty units of the dump, bounded by the segments with file contents
++    # and the declared windows, so its base does not move between captures.
++    fixed = [(v[2], v[2] + v[5]) for v in load_phdrs(elf) if v[0] == 1 and v[4]]
++    taken = fixed + [(b, b + s) for b, s in spans]
++    found = []
++    for token in tokens:
++        if ':' in token:
++            continue
++        pc = int(token, 16)
++        if pc >= len(dump) or any(lo <= pc < hi for lo, hi in taken + found):
++            continue
++        floor = max([hi for lo, hi in taken if hi <= pc] + [0])
++        ceil = min([lo for lo, hi in taken if lo > pc] + [len(dump)])
++        lo = pc & ~(UNIT - 1)
++        while lo - UNIT >= floor and pc - lo < cap and any(dump[lo - UNIT:lo]):
++            lo -= UNIT
++        hi = (pc & ~(UNIT - 1)) + UNIT
++        while hi + UNIT <= ceil and hi - lo < cap and any(dump[hi:hi + UNIT]):
++            hi += UNIT
++        lo = max(lo, (floor + 15) & ~15)
++        hi = min(hi, ceil & ~3)
++        if hi - lo >= 0x400:
++            found.append((lo, hi))
++    return [(lo, hi - lo) for lo, hi in found]
++
++
+ def main() -> None:
+     if len(sys.argv) not in (3, 5, 6) or sys.argv[1] not in ('list', 'capture'):
+         sys.exit(__doc__)
+@@ -70,8 +104,10 @@ def main() -> None:
+     dump = open(sys.argv[3], 'rb').read()
+     outdir = sys.argv[4]
+     misses = sys.argv[5] if len(sys.argv) > 5 else None
+-    for base, _ in wins:
+-        size = extent(dump, base)
++    spans = [(base, extent(dump, base)) for base, _ in wins]
++    if misses and os.path.exists(misses):
++        spans += loaded(elf, dump, spans, open(misses).read().split())
++    for base, size in spans:
+         blob = dump[base:base + size]
+         if not any(blob):
+             continue
+-- 
+2.43.0
+

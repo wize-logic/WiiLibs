@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 21:52:03 -0500
+Subject: [PATCH] vu: vfix tells a normal float from a denormal by its bits as
+ an integer
+
+vfix compared the clamped lanes as floats with the smallest normal one. They are finite and non-negative,
+whose bits order as integers, so an integer compare gives the same lanes; on a host without vector
+registers (the Wii's 750) the float compare moved every lane through memory into a float register.
+---
+ runtime/include/ps2/vu_ops.hpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index fe341d0..b3638c1 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -421,7 +421,9 @@ PS2_VU_INLINE bool vany(v4i m) {
+ PS2_VU_INLINE v4u vsel(v4u old, v4u now, v4u mask) { return (now & mask) | (old & ~mask); }
+ PS2_VU_INLINE v4u vfix(v4u x) {
+     const v4i clamped = vmin_i((v4i)(x & 0x7FFFFFFFu), (v4i){0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF});
+-    const v4i normal = (v4f)clamped >= (v4f)(v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
++    // clamped is a finite non-negative float's bits, which order as integers: no trip through the FPU
++    // (a host without vector registers moves every lane to a float register and back for it)
++    const v4i normal = clamped >= (v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
+     return (x & 0x80000000u) | (v4u)(clamped & normal);
+ }
+ PS2_VU_INLINE v4f vin(v4u x) { return (v4f)vfix(x); }

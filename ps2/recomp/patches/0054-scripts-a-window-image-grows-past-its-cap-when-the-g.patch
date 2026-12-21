@@ -1,0 +1,36 @@
+From 501936e9fdeba24ed724c29e7cd3b5f97e0ba5c8 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:48:35 -0500
+Subject: [PATCH 54/58] scripts: a window image grows past its cap when the
+ game runs code beyond it
+
+A window the game fills with more than 256 KiB of code was split at the cap into a window image and a loaded image, and the jump tables of one lay in the other. A miss past the cap in units written without a gap now takes the whole run as one image.
+---
+ scripts/windows.py | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/windows.py b/scripts/windows.py
+index a7e9b16..a752417 100644
+--- a/scripts/windows.py
++++ b/scripts/windows.py
+@@ -111,7 +111,16 @@ def main() -> None:
+     misses = sys.argv[5] if len(sys.argv) > 5 else None
+     spans = [(base, extent(dump, base)) for base, _ in wins]
+     if misses and os.path.exists(misses):
+-        spans += loaded(elf, dump, spans, open(misses).read().split())
++        tokens = open(misses).read().split()
++        # A miss past a window's usual extent, in units the game wrote without
++        # a gap, means the window holds more than the cap: the image then takes
++        # the whole run of units, so its jump tables and callees stay in it.
++        pcs = [int(t, 16) for t in tokens if ':' not in t]
++        for k, (base, size) in enumerate(spans):
++            whole = extent(dump, base, cap=0x800000)
++            if any(base + size <= pc < base + whole for pc in pcs):
++                spans[k] = (base, whole)
++        spans += loaded(elf, dump, spans, tokens)
+     for base, size in spans:
+         blob = dump[base:base + size]
+         if not any(blob):
+-- 
+2.43.0
+

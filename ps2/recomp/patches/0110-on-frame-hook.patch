@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:36:20 -0500
+Subject: [PATCH] Hosts can take each displayed frame through an on_frame hook
+
+---
+ runtime/include/ps2/system.hpp | 5 +++++
+ runtime/src/system.cpp         | 7 +++++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 615eb6e..8b1fd59 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -54,6 +54,11 @@ struct Options {
+     std::vector<AxisPress> axis_presses;
+     std::vector<Patch> patches;
+     std::function<void()> on_vblank;
++    // Called at each vblank with the picture the display circuits show (as copy_frame gives it: one
++    // word a pixel, red in the low byte, interlaced fields blended), `stride` pixels from one row to the
++    // next. Unset (the default): no frame is read out. Runs on the emulation thread, so a host that
++    // renders on its own thread (start_render_thread) takes frames from render_pending instead.
++    std::function<void(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t stride)> on_frame;
+     std::function<void(const std::string &name, const std::uint8_t *code, std::size_t size)> on_vu_program;
+     std::string memcard_path;
+     std::function<void()> on_memcard_saved;
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 6d22bcc..2c54100 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -110,6 +110,12 @@ void dump_frame() {
+     std::fclose(f);
+ }
+ 
++void hand_frame() {
++    static std::vector<std::uint32_t> rgba;
++    std::uint32_t w = 0, h = 0;
++    if (gs::copy_frame(rgba, w, h)) g_options.on_frame(rgba.data(), w, h, w);
++}
++
+ void apply_presses() {
+     // Once the last press is over the pad is left alone, so the web page's live input works after a scripted start.
+     std::uint64_t last = 0;
+@@ -169,6 +175,7 @@ void vblank() {
+     apply_presses();
+     apply_patches(false);
+     if (g_options.on_vblank) g_options.on_vblank();
++    if (g_options.on_frame) hand_frame();
+     iop::sio2::flush_cards();
+     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
+     if (!g_options.frames_dir.empty() && g_options.frame_every && g_frames % g_options.frame_every == 0) dump_frame();
+-- 
+2.43.0
+

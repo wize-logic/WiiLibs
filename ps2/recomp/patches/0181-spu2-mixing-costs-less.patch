@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 19:40:09 -0500
+Subject: [PATCH] spu2: the mixer's batch costs about a third less, sample for
+ sample the same
+
+Measured on ppc-be (tools/qemu_icount.py) over windows of Tekken 5 replayed with PS2_SPU2_TRACE.
+An envelope rate's step is worked out once a batch; a voice's batch runs in two passes (its
+samples through the envelope, its state in locals; then the mix at its volumes), and in sustain a
+run of samples whose steps leave the level as it is (held at its limit, or before a slow rate's next
+change) skips them. The input's IRQ checks go a run at a time, check_irq returns at once while no
+core's IRQ is armed, a block's words are read once, small copies are inline, and the mute and level
+switches' copies are made only when they are on. PS2_AUDIO_HASH and the replays' hashes are the same.
+---
+ runtime/src/iop/spu2.cpp | 281 ++++++++++++++++++++++++++++-----------
+ 1 file changed, 205 insertions(+), 76 deletions(-)
+
+diff --git a/runtime/src/iop/spu2.cpp b/runtime/src/iop/spu2.cpp
+index d8a088f..7f93263 100644
+--- a/runtime/src/iop/spu2.cpp
++++ b/runtime/src/iop/spu2.cpp
+@@ -33,20 +33,36 @@ static_assert(kRingWords % kBatch == 0, "a batch must not straddle the ring end"
+ 
+ enum Phase { kOff, kAttack, kDecay, kSustain, kRelease };
+ 
++// An envelope rate's step, worked out once for a batch rather than at every sample.
++struct EnvRate {
++    int cycles = 1;         // samples between two changes
++    int delta = 0;          // the change
++    bool slow_high = false; // exponential increase: 4 times the samples above 0x6000
++    bool scaled = false;    // exponential decrease: the change times level / 0x8000
++};
++
++EnvRate env_rate(int rate, bool decrease, bool exponential) {
++    const int shift = rate >> 2;
++    EnvRate r;
++    r.cycles = 1 << std::max(0, shift - 11);
++    r.delta = (decrease ? -8 + (rate & 3) : 7 - (rate & 3)) << std::max(0, 11 - shift);
++    r.slow_high = exponential && !decrease;
++    r.scaled = exponential && decrease;
++    return r;
++}
++
+ struct Envelope {
+     int counter = 0;
+     std::int32_t level = 0;
+ 
+-    void step(int rate, bool decrease, bool exponential) {
+-        const int shift = rate >> 2;
+-        int cycles = 1 << std::max(0, shift - 11);
+-        if (exponential && !decrease && level > 0x6000) cycles *= 4;
++    void step(const EnvRate &r) {
++        const int cycles = r.slow_high && level > 0x6000 ? r.cycles * 4 : r.cycles;
+         if (++counter < cycles) return;
+         counter = 0;
+-        int delta = (decrease ? -8 + (rate & 3) : 7 - (rate & 3)) << std::max(0, 11 - shift);
+-        if (exponential && decrease) delta = delta * level / 0x8000;
++        const int delta = r.scaled ? r.delta * level / 0x8000 : r.delta;
+         level = std::clamp(level + delta, 0, 0x7FFF);
+     }
++    void step(int rate, bool decrease, bool exponential) { step(env_rate(rate, decrease, exponential)); }
+ };
+ 
+ struct Voice {
+@@ -286,7 +302,25 @@ void trace_output(const std::int16_t *out, std::size_t samples) {
+     }
+ }
+ 
++// A small copy of halfwords a word at a time, inline: a C library's memcpy costs more than the copy.
++template <std::size_t kHalfwords>
++void copy_halfwords(void *dst, const void *src) {
++    static_assert(kHalfwords % 2 == 0);
++    auto *d = static_cast<unsigned char *>(dst);
++    const auto *s = static_cast<const unsigned char *>(src);
++    for (std::size_t i = 0; i < kHalfwords * 2; i += 4) {
++        std::uint32_t w;
++        std::memcpy(&w, s + i, 4);
++        std::memcpy(d + i, &w, 4);
++    }
++}
++
++bool irq_armed() {
++    return ((g_cores[0].attr & 0x40u) && !g_cores[0].irq) || ((g_cores[1].attr & 0x40u) && !g_cores[1].irq);
++}
++
+ void check_irq(std::uint32_t address, std::uint32_t words) {
++    if (!irq_armed()) return;
+     for (Core &k : g_cores) {
+         if (!(k.attr & 0x40u) || k.irq) continue;
+         if (((k.irqa - address) & kRamMask) >= words) continue;
+@@ -304,15 +338,21 @@ void decode_block(Voice &v, std::int16_t *out) {
+     const std::uint16_t header = g_ram[at];
+     const int shift = header & 0xF, filter = std::min((header >> 4) & 0xF, 4);
+     const unsigned flags = header >> 8;
+-    for (int i = 0; i < 28; ++i) {
+-        const std::uint16_t word = g_ram[(at + 1 + i / 4) & kRamMask];
+-        std::int32_t sample = static_cast<std::int16_t>(((word >> ((i & 3) * 4)) & 0xF) << 12) >> shift;
+-        sample += (v.s1 * kFilter[filter][0] + v.s2 * kFilter[filter][1] + 32) >> 6;
+-        sample = std::clamp(sample, -32768, 32767);
+-        v.s2 = v.s1;
+-        v.s1 = sample;
+-        out[i] = static_cast<std::int16_t>(sample);
++    const int f0 = kFilter[filter][0], f1 = kFilter[filter][1];
++    std::int32_t s1 = v.s1, s2 = v.s2;
++    for (int w = 0; w < 7; ++w) {
++        const std::uint32_t word = g_ram[(at + 1 + w) & kRamMask];
++        for (int j = 0; j < 4; ++j) {
++            std::int32_t sample = static_cast<std::int16_t>(((word >> (j * 4)) & 0xF) << 12) >> shift;
++            sample += (s1 * f0 + s2 * f1 + 32) >> 6;
++            sample = std::clamp(sample, -32768, 32767);
++            s2 = s1;
++            s1 = sample;
++            out[w * 4 + j] = static_cast<std::int16_t>(sample);
++        }
+     }
++    v.s1 = s1;
++    v.s2 = s2;
+     v.block[out == v.buffer ? 0 : 1] = at;
+     block_end(v)[out == v.buffer ? 0 : 1] = (flags & 1u) != 0;
+     if ((flags & 4u) && !v.lsax_written) v.lsax = at;
+@@ -340,65 +380,140 @@ void key_on(Voice &v) {
+     check_irq(v.block[0], 8);
+ }
+ 
+-void update_envelope(Voice &v) {
+-    Envelope &e = v.env;
+-    switch (v.phase) {
+-    case kAttack:
+-        e.step((v.adsr1 >> 8) & 0x7F, false, v.adsr1 & 0x8000u);
+-        if (e.level >= 0x7FFF) v.phase = kDecay;
+-        break;
+-    case kDecay:
+-        e.step(((v.adsr1 >> 4) & 0xF) << 2, true, true);
+-        if (e.level <= ((v.adsr1 & 0xF) + 1) * 0x800) v.phase = kSustain;
+-        break;
+-    case kSustain:
+-        e.step((v.adsr2 >> 6) & 0x7F, v.adsr2 & 0x4000u, v.adsr2 & 0x8000u);
+-        break;
+-    case kRelease:
+-        e.step((v.adsr2 & 0x1F) << 2, true, v.adsr2 & 0x20u);
+-        if (e.level <= 0) v.phase = kOff;
+-        break;
+-    default:
+-        break;
++// the ADSR envelope's rate in a phase (adsr1 and adsr2 do not change during a batch)
++EnvRate phase_rate(const Voice &v, Phase phase) {
++    switch (phase) {
++    case kAttack: return env_rate((v.adsr1 >> 8) & 0x7F, false, v.adsr1 & 0x8000u);
++    case kDecay: return env_rate(((v.adsr1 >> 4) & 0xF) << 2, true, true);
++    case kSustain: return env_rate((v.adsr2 >> 6) & 0x7F, v.adsr2 & 0x4000u, v.adsr2 & 0x8000u);
++    case kRelease: return env_rate((v.adsr2 & 0x1F) << 2, true, v.adsr2 & 0x20u);
++    default: return EnvRate{};
+     }
+ }
+ 
+-std::int32_t volume(std::uint16_t reg, Envelope &e) {
+-    if (!(reg & 0x8000u)) return static_cast<std::int16_t>(reg << 1);
+-    e.step(reg & 0x7F, reg & 0x2000u, reg & 0x4000u);
+-    return e.level;
+-}
++// a sweeping volume's rate (its register does not change during a batch)
++EnvRate sweep_rate(std::uint16_t reg) { return env_rate(reg & 0x7F, reg & 0x2000u, reg & 0x4000u); }
+ 
+ std::int16_t clamp16(std::int32_t v) { return static_cast<std::int16_t>(std::clamp(v, -32768, 32767)); }
+ 
++// One voice's batch, in two passes with the same arithmetic per sample as one: the voice's samples
++// through its ADSR envelope, then their mix into the core's sum at the voice's volumes. The envelope's
++// state is held in locals, its rate worked out once, and both written back around a block's decode
++// (which may end the voice). In sustain, a run of samples whose envelope steps leave the level as it
++// is (a level held at its limit, or the steps before a slow rate's next change) skips the steps.
+ void render_voice(Voice &v, std::int32_t (*sum)[2], std::int16_t *raw) {
+     if (v.key_on) key_on(v);
+     const std::uint32_t step = std::min<std::uint32_t>(v.pitch, 0x3FFFu);
+-    const bool sweep_l = v.voll & 0x8000u, sweep_r = v.volr & 0x8000u;
+-    const std::int32_t fixed_l = static_cast<std::int16_t>(v.voll << 1), fixed_r = static_cast<std::int16_t>(v.volr << 1);
++    const std::int32_t sustain_level = ((v.adsr1 & 0xF) + 1) * 0x800;
++    bool *const ends = block_end(v);
++    const std::int16_t *const buffer = v.buffer;
++    Phase phase = v.phase;
++    EnvRate rate = phase_rate(v, phase);
++    Envelope env = v.env;
+     std::uint32_t position = v.position;
+-    for (unsigned n = 0; n < kBatch; ++n) {
+-        if (v.phase == kOff) break;
++    std::int32_t outs[kBatch];
++    // the next sample, interpolated; the position steps on, and past the second block the blocks move
++    // on (a block's end without a loop puts the voice into release at level 0)
++    auto next_sample = [&]() {
+         const std::uint32_t index = position >> 12, frac = position & 0xFFFu;
+-        const std::int32_t sample = (v.buffer[index] * static_cast<std::int32_t>(0x1000 - frac) + v.buffer[index + 1] * static_cast<std::int32_t>(frac)) >> 12;
++        const std::int32_t sample = (buffer[index] * static_cast<std::int32_t>(0x1000 - frac) + buffer[index + 1] * static_cast<std::int32_t>(frac)) >> 12;
+         position += step;
+-        while ((position >> 12) >= 28) {
+-            position -= 28u << 12;
+-            std::memmove(v.buffer, v.buffer + 28, 28 * sizeof(std::int16_t));
+-            v.end |= block_end(v)[0];
+-            v.block[0] = v.block[1];
+-            block_end(v)[0] = block_end(v)[1];
+-            v.position = position;
+-            check_irq(v.block[0], 8);
+-            decode_block(v, v.buffer + 28);
++        if ((position >> 12) >= 28) [[unlikely]] {
++            v.env = env;
++            v.phase = phase;
++            while ((position >> 12) >= 28) {
++                position -= 28u << 12;
++                copy_halfwords<28>(v.buffer, v.buffer + 28); // (the halves do not overlap)
++                v.end |= ends[0];
++                v.block[0] = v.block[1];
++                ends[0] = ends[1];
++                v.position = position;
++                check_irq(v.block[0], 8);
++                decode_block(v, v.buffer + 28);
++            }
++            env = v.env;
++            if (v.phase != phase) {
++                phase = v.phase;
++                rate = phase_rate(v, phase);
++            }
++        }
++        return sample;
++    };
++    // the envelope's step for a sample, and the phase it leads to
++    auto envelope = [&]() {
++        env.step(rate);
++        if (phase == kSustain) return;
++        Phase next = phase;
++        if (phase == kAttack && env.level >= 0x7FFF) next = kDecay;
++        else if (phase == kDecay && env.level <= sustain_level) next = kSustain;
++        else if (phase == kRelease && env.level <= 0) next = kOff;
++        if (next != phase) {
++            phase = next;
++            rate = phase_rate(v, phase);
+         }
+-        update_envelope(v);
+-        const std::int32_t out = sample * v.env.level >> 15;
+-        if (raw) raw[n] = clamp16(out);
+-        sum[n][0] += out * (sweep_l ? volume(v.voll, v.vol[0]) : fixed_l) >> 15;
+-        sum[n][1] += out * (sweep_r ? volume(v.volr, v.vol[1]) : fixed_r) >> 15;
++    };
++    unsigned count = 0;
++    while (count < kBatch && phase != kOff) {
++        if (phase == kSustain) {
++            const int cycles = rate.slow_high && env.level > 0x6000 ? rate.cycles * 4 : rate.cycles;
++            bool still = false;
++            if (cycles == 1 && env.counter == 0) {
++                const int delta = rate.scaled ? rate.delta * env.level / 0x8000 : rate.delta;
++                still = delta == 0 || (delta > 0 && env.level == 0x7FFF) || (delta < 0 && env.level == 0);
++            }
++            const int quiet = still ? static_cast<int>(kBatch) : cycles - 1 - env.counter;
++            if (quiet > 0) {
++                const unsigned end = std::min(kBatch, count + static_cast<unsigned>(quiet));
++                const std::int32_t level = env.level;
++                while (count < end) {
++                    const std::int32_t sample = next_sample();
++                    if (phase != kSustain) [[unlikely]] { // the voice's end: this sample's step as usual
++                        envelope();
++                        outs[count++] = sample * env.level >> 15;
++                        break;
++                    }
++                    if (!still) ++env.counter;
++                    outs[count++] = sample * level >> 15;
++                }
++                continue;
++            }
++        }
++        const std::int32_t sample = next_sample();
++        envelope();
++        outs[count++] = sample * env.level >> 15;
+     }
++    v.env = env;
++    v.phase = phase;
+     v.position = position;
++    if (raw)
++        for (unsigned n = 0; n < count; ++n) raw[n] = clamp16(outs[n]);
++    const bool sweep_l = v.voll & 0x8000u, sweep_r = v.volr & 0x8000u;
++    if (!sweep_l && !sweep_r) {
++        const std::int32_t left = static_cast<std::int16_t>(v.voll << 1), right = static_cast<std::int16_t>(v.volr << 1);
++        for (unsigned n = 0; n < count; ++n) {
++            sum[n][0] += outs[n] * left >> 15;
++            sum[n][1] += outs[n] * right >> 15;
++        }
++        return;
++    }
++    const EnvRate rate_l = sweep_l ? sweep_rate(v.voll) : EnvRate{}, rate_r = sweep_r ? sweep_rate(v.volr) : EnvRate{};
++    const std::int32_t fixed_l = static_cast<std::int16_t>(v.voll << 1), fixed_r = static_cast<std::int16_t>(v.volr << 1);
++    Envelope vol_l = v.vol[0], vol_r = v.vol[1];
++    for (unsigned n = 0; n < count; ++n) {
++        std::int32_t left = fixed_l, right = fixed_r;
++        if (sweep_l) {
++            vol_l.step(rate_l);
++            left = vol_l.level;
++        }
++        if (sweep_r) {
++            vol_r.step(rate_r);
++            right = vol_r.level;
++        }
++        sum[n][0] += outs[n] * left >> 15;
++        sum[n][1] += outs[n] * right >> 15;
++    }
++    v.vol[0] = vol_l;
++    v.vol[1] = vol_r;
+ }
+ 
+ void feed_input(int core) {
+@@ -430,17 +545,30 @@ void feed_input(int core) {
+     }
+ }
+ 
+-void render_input(int core, std::int32_t &left, std::int32_t &right, std::int16_t &raw_l, std::int16_t &raw_r) {
++// The core's input (the streamed music) into the batch: the frames queued, up to a batch. Its reads
++// of SPU RAM's input ring are checked against IRQA a run at a time (up to the ring's end).
++void render_input(int core, std::int32_t (*sum)[2], std::int16_t *raw_l, std::int16_t *raw_r) {
+     Core &k = g_cores[core];
+-    if (!k.input_count) return;
+-    const unsigned slot = k.input_read;
+-    check_irq(kInputBase[core] + slot, 1);
+-    raw_l = k.input[slot][0];
+-    raw_r = k.input[slot][1];
+-    left += k.input[slot][0] * static_cast<std::int16_t>(k.bvol[0]) >> 15;
+-    right += k.input[slot][1] * static_cast<std::int16_t>(k.bvol[1]) >> 15;
+-    k.input_read = (k.input_read + 1) % kInputFrames;
+-    --k.input_count;
++    const unsigned count = std::min<unsigned>(kBatch, k.input_count);
++    if (!count) return;
++    const std::int32_t volume_l = static_cast<std::int16_t>(k.bvol[0]), volume_r = static_cast<std::int16_t>(k.bvol[1]);
++    unsigned slot = k.input_read;
++    for (unsigned n = 0; n < count;) {
++        const unsigned run = std::min(count - n, kInputFrames - slot);
++        check_irq(kInputBase[core] + slot, run);
++        for (const unsigned end = n + run; n < end; ++n, ++slot) {
++            const std::int16_t l = k.input[slot][0], r = k.input[slot][1];
++            if (raw_l) {
++                raw_l[n] = l;
++                raw_r[n] = r;
++            }
++            sum[n][0] += l * volume_l >> 15;
++            sum[n][1] += r * volume_r >> 15;
++        }
++        slot %= kInputFrames;
++    }
++    k.input_read = slot;
++    k.input_count -= count;
+ }
+ 
+ std::int32_t master(std::uint16_t reg) { return reg & 0x8000u ? 0x7FFF : static_cast<std::int16_t>(reg << 1); }
+@@ -452,7 +580,7 @@ void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
+     const auto pos = static_cast<std::uint32_t>(g_next_tick / (kBatch * kCyclesPerSample) % (kRingWords / kBatch) * kBatch);
+     for (std::uint32_t r = 0; r < 8; ++r) {
+         const std::uint32_t at = (r < 4 ? 0u : 0x1000u) + core * 0x800u + (r & 3u) * kRingWords + pos;
+-        for (unsigned n = 0; n < kBatch; ++n) g_ram[at + n] = static_cast<std::uint16_t>(rings[r][n]);
++        copy_halfwords<kBatch>(&g_ram[at], rings[r]); // (the same bits)
+         check_irq(at, kBatch);
+     }
+ }
+@@ -471,7 +599,9 @@ void tick() {
+     static const bool levels = std::getenv("PS2_SPU2_LEVELS") != nullptr;
+     static double voice_energy = 0, music_energy = 0;
+     static std::uint64_t level_samples = 0;
+-    std::int32_t voices[2][kBatch][2] = {};
++    // the voices' sum apart from the input's, only for the mute and level switches
++    const bool split = mute_music || mute_voices || levels;
++    std::int32_t voices[2][kBatch][2];
+     for (int c = 0; c < 2; ++c) {
+         for (int i = 0; i < 24; ++i) {
+             Voice &v = g_cores[c].voices[i];
+@@ -482,16 +612,14 @@ void tick() {
+             }
+             render_voice(v, sum[c], i == 1 ? rings[c][2] : i == 3 ? rings[c][3] : nullptr);
+         }
+-        std::memcpy(voices[c], sum[c], sizeof voices[c]);
++        if (split) std::memcpy(voices[c], sum[c], sizeof voices[c]);
+         // Reverb is not modelled, so the wet rings stay silent.
+         for (unsigned n = 0; n < kBatch; ++n) {
+             rings[c][4][n] = clamp16(sum[c][n][0]);
+             rings[c][5][n] = clamp16(sum[c][n][1]);
+         }
+-        std::int16_t unused[2];
+-        for (unsigned n = 0; n < kBatch; ++n)
+-            render_input(c, sum[c][n][0], sum[c][n][1], c ? unused[0] : rings[0][0][n], c ? unused[1] : rings[0][1][n]);
+-        for (unsigned n = 0; n < kBatch; ++n)
++        render_input(c, sum[c], c ? nullptr : rings[0][0], c ? nullptr : rings[0][1]);
++        for (unsigned n = 0; split && n < kBatch; ++n)
+             for (int s = 0; s < 2; ++s) {
+                 const std::int32_t music = sum[c][n][s] - voices[c][n][s], scale = master(g_cores[c].mvol[s]);
+                 if (levels) {
+@@ -509,10 +637,11 @@ void tick() {
+         voice_energy = music_energy = 0;
+         level_samples = 0;
+     }
++    const std::int32_t masters[2][2] = {{master(g_cores[0].mvol[0]), master(g_cores[0].mvol[1])}, {master(g_cores[1].mvol[0]), master(g_cores[1].mvol[1])}};
+     for (unsigned n = 0; n < kBatch; ++n) {
+         std::int32_t mix[2] = {};
+         for (int c = 0; c < 2; ++c) {
+-            const std::int32_t l = sum[c][n][0] * master(g_cores[c].mvol[0]) >> 15, r = sum[c][n][1] * master(g_cores[c].mvol[1]) >> 15;
++            const std::int32_t l = sum[c][n][0] * masters[c][0] >> 15, r = sum[c][n][1] * masters[c][1] >> 15;
+             if (!c) {
+                 rings[1][0][n] = clamp16(l);
+                 rings[1][1][n] = clamp16(r);
+-- 
+2.43.0
+

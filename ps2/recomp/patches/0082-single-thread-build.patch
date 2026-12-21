@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:41:57 -0500
+Subject: [PATCH] runtime: a one-thread build for targets without thread-local
+ storage
+
+PS2_SINGLE_THREAD keeps the GS queue's role in a plain variable instead of a
+thread_local (a console's EABI may have no TLS: devkitPPC's GCC addresses it
+from r2, the small data base) and makes start_render_thread and
+start_vu_thread decline, so both rings stay off and the GS and VU1 work runs
+inline on the emulation thread, as it already does headless. Without the
+definition nothing changes.
+---
+ runtime/src/gs/queue.cpp | 7 +++++++
+ runtime/src/system.cpp   | 6 ++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/runtime/src/gs/queue.cpp b/runtime/src/gs/queue.cpp
+index 66cdf48..ea71727 100644
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -26,7 +26,14 @@ namespace {
+ constexpr std::uint64_t align16(std::uint64_t n) { return (n + 15) & ~15ull; }
+ 
+ Ring g_render, g_vu;
++// PS2_SINGLE_THREAD: a port that runs the emulation, the vector unit and the renderer on one
++// thread and starts neither ring (a console without native thread-local storage) keeps the role
++// in a plain variable.
++#ifdef PS2_SINGLE_THREAD
++Role g_role = Role::Emulation;
++#else
+ thread_local Role g_role = Role::Emulation;
++#endif
+ std::atomic<std::uint64_t> g_waited_us[3] = {};
+ 
+ struct WaitTimer {
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 965270d..6d22bcc 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -526,8 +526,14 @@ bool attach_window(const WindowTarget &t) { return gs::attach_window(static_cast
+ void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_window(width, height); }
+ bool present_frame() { return gs::present(); }
+ void init_graphics() { gs::init(); }
++#ifdef PS2_SINGLE_THREAD
++// (gs/queue.cpp: the build keeps one thread, so the rings stay off and everything runs inline)
++void start_render_thread() { std::fprintf(stderr, "[ee] one-thread build: no render thread\n"); }
++void start_vu_thread() { std::fprintf(stderr, "[ee] one-thread build: no VU thread\n"); }
++#else
+ void start_render_thread() { gs::start_thread(); }
+ void start_vu_thread() { gs::queue::vu().start(32u << 20); }
++#endif
+ 
+ std::atomic<double> g_vu_idle_ms{0.0};
+ 
+-- 
+2.43.0
+

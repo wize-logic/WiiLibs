@@ -1,0 +1,100 @@
+From 4eea4d901ccce38b190003c4e83ecf099c46a876 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 16:38:38 -0500
+Subject: [PATCH 60/60] dmac/vif: a DMA tag sent with TTE gives the VIF its
+ upper two words only
+
+With CHCR.TTE the VIF receives the tag's upper 64 bits as two VIF codes.
+The runtime sent the whole quadword with its lower half zeroed, which is
+harmless between commands but adds two words to an UNPACK whose data runs
+across the tag; the stream then read data as a command, the I bit stalled
+VIF1 and the thread waiting for its DMA never woke. vif::transfer_words
+takes a word count (the VU thread's queue carries it in arg1).
+---
+ runtime/src/dmac.cpp   |  7 +------
+ runtime/src/system.cpp |  2 +-
+ runtime/src/vif.cpp    | 11 ++++++-----
+ runtime/src/vif.hpp    |  3 +++
+ 4 files changed, 11 insertions(+), 12 deletions(-)
+
+diff --git a/runtime/src/dmac.cpp b/runtime/src/dmac.cpp
+index 962965b..9c80f24 100644
+--- a/runtime/src/dmac.cpp
++++ b/runtime/src/dmac.cpp
+@@ -245,12 +245,7 @@ void run_chain(int ch) {
+         const bool irq = (tag >> 31) & 1u;
+         const std::uint32_t addr = static_cast<std::uint32_t>(tag >> 32) & 0x7FFFFFF0u;
+         const std::uint32_t addr_full = addr | (static_cast<std::uint32_t>(tag >> 63) << 31);
+-        if (tte && (ch == 0 || ch == 1)) {
+-            std::uint8_t q[16];
+-            std::memcpy(q, tagp, 16);
+-            std::memset(q, 0, 8);
+-            vif::transfer(ch, q, 1);
+-        }
++        if (tte && (ch == 0 || ch == 1)) vif::transfer_words(ch, tagp + 8, 2);
+         bool end = false;
+         const std::uint32_t tag_at = c.tadr;
+         std::uint32_t data = c.tadr + 16;
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index c7dcc0c..03d53d0 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -543,7 +543,7 @@ void run_vu_thread() {
+         const std::uint8_t *payload = nullptr;
+         while (in.peek(h, payload)) {
+             switch (h.type) {
+-            case gs::queue::kVif1: vif::transfer(1, payload, h.arg0); break;
++            case gs::queue::kVif1: vif::transfer_words(1, payload, h.arg1 ? h.arg0 : h.arg0 * 4); break;
+             case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
+             case gs::queue::kGif: gif::transfer(static_cast<int>(h.arg0), payload, h.arg1); break;
+             case gs::queue::kPath3Idle: gif::vif1_idle(); break;
+diff --git a/runtime/src/vif.cpp b/runtime/src/vif.cpp
+index 558b30a..b9e5bcd 100644
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -310,22 +310,23 @@ void stats() {
+     }
+ }
+ 
+-void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {
+-    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, qwc, 0, data, qwc * 16);
++void transfer_words(int unit, const std::uint8_t *data, std::uint32_t count) {
++    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, count, 1, data, count * 4);
+     Unit &u = state(unit);
+     if (u.pending.empty() && !u.stalled) {
+         const auto *words = reinterpret_cast<const std::uint32_t *>(data);
+-        const std::size_t count = static_cast<std::size_t>(qwc) * 4;
+         const std::size_t pos = run(unit, words, count);
+         if (pos < count) u.pending.assign(words + pos, words + count);
+         return;
+     }
+     const std::size_t old = u.pending.size();
+-    u.pending.resize(old + static_cast<std::size_t>(qwc) * 4);
+-    std::memcpy(u.pending.data() + old, data, static_cast<std::size_t>(qwc) * 16);
++    u.pending.resize(old + count);
++    std::memcpy(u.pending.data() + old, data, static_cast<std::size_t>(count) * 4);
+     process(unit);
+ }
+ 
++void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) { transfer_words(unit, data, qwc * 4); }
++
+ bool stalled(int unit) { return state(unit).stalled; }
+ 
+ std::uint32_t read(int unit, std::uint32_t reg) {
+diff --git a/runtime/src/vif.hpp b/runtime/src/vif.hpp
+index 45624eb..b2ea8ef 100644
+--- a/runtime/src/vif.hpp
++++ b/runtime/src/vif.hpp
+@@ -14,6 +14,9 @@ void reset();
+ void reset_vu_side();
+ void stats();
+ void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc);
++// Words rather than quadwords: a DMA tag sent with CHCR.TTE gives the VIF only
++// its upper 64 bits, two VIF codes, so a command's data may run across it.
++void transfer_words(int unit, const std::uint8_t *data, std::uint32_t words);
+ bool stalled(int unit);
+ std::uint32_t read(int unit, std::uint32_t reg);
+ void write(int unit, std::uint32_t reg, std::uint32_t value);
+-- 
+2.43.0
+

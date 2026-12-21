@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 17:17:28 -0500
+Subject: [PATCH] vu: MAX and MINI compare bits as sign-magnitude integers and
+ pass denormals through
+
+The VU's MAX/MINI (and the VU0 macro forms) went through fp::key, which
+flushes denormals to zero as the EE FPU's compares do. VU programs load
+integers with LOI and move them into a vector with MAXi against vf0 (a GIF
+tag's NLOOP|EOP word 0x8009, its REGS 0xE): those are denormals as floats,
+so the result was 0, the kicked tag had NLOOP 0 and no EOP, and PATH1 read
+all of VU1 memory as one packet. The VU orders the raw bits (PCSX2's fp_max:
+both negative take the smaller as s32, else the larger), so -0 < +0 and
+nothing is flushed. The EE FPU's MAX.S/MIN.S and C.cond keep flushing.
+---
+ runtime/include/ps2/fpu.hpp    | 10 ++++++++++
+ runtime/include/ps2/vu.hpp     |  8 ++++----
+ runtime/include/ps2/vu_ops.hpp | 13 ++++++-------
+ runtime/src/vu_jit.cpp         | 22 +++++++++++++++++++---
+ runtime/src/vu_micro.cpp       | 16 ++++++++--------
+ 5 files changed, 47 insertions(+), 22 deletions(-)
+
+diff --git a/runtime/include/ps2/fpu.hpp b/runtime/include/ps2/fpu.hpp
+index faf3ebe..00b0390 100644
+--- a/runtime/include/ps2/fpu.hpp
++++ b/runtime/include/ps2/fpu.hpp
+@@ -121,6 +121,16 @@ inline std::int32_t key(std::uint32_t x) {
+ inline std::uint32_t max(std::uint32_t a, std::uint32_t b) { return key(a) >= key(b) ? a : b; }
+ inline std::uint32_t min(std::uint32_t a, std::uint32_t b) { return key(a) <= key(b) ? a : b; }
+ 
++// The VU's MAX and MINI compare the operands' bits as sign-magnitude integers and
++// flush nothing: a denormal (an integer a program loads with LOI and moves with
++// MAXi against vf0) passes through whole, and -0 is below +0.
++inline std::int64_t vu_key(std::uint32_t x) {
++    const auto magnitude = static_cast<std::int64_t>(x & kAbs);
++    return (x & kSign) ? -magnitude - 1 : magnitude;
++}
++inline std::uint32_t vu_max(std::uint32_t a, std::uint32_t b) { return vu_key(a) >= vu_key(b) ? a : b; }
++inline std::uint32_t vu_min(std::uint32_t a, std::uint32_t b) { return vu_key(a) <= vu_key(b) ? a : b; }
++
+ inline std::uint32_t to_fixed(std::uint32_t x, int fraction) {
+     const int e = static_cast<int>(exponent(x)) + fraction;
+     if (e <= 126 || !exponent(x)) return 0;
+diff --git a/runtime/include/ps2/vu.hpp b/runtime/include/ps2/vu.hpp
+index 3c47982..44994b9 100644
+--- a/runtime/include/ps2/vu.hpp
++++ b/runtime/include/ps2/vu.hpp
+@@ -85,16 +85,16 @@ inline void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uin
+     arith(v, dest, fd, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
+ }
+ inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+-    apply(v, dest, fd, [&](int i) { return fp::max(v.vf[fs].w[i], v.vf[ft].w[i]); });
++    apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], v.vf[ft].w[i]); });
+ }
+ inline void maxbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+-    apply(v, dest, fd, [&](int i) { return fp::max(v.vf[fs].w[i], t); });
++    apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], t); });
+ }
+ inline void mini(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+-    apply(v, dest, fd, [&](int i) { return fp::min(v.vf[fs].w[i], v.vf[ft].w[i]); });
++    apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], v.vf[ft].w[i]); });
+ }
+ inline void minibc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+-    apply(v, dest, fd, [&](int i) { return fp::min(v.vf[fs].w[i], t); });
++    apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], t); });
+ }
+ 
+ inline void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index c0418c8..b0eaa9c 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -380,8 +380,8 @@ PS2_VU_INLINE std::uint32_t sub(std::uint32_t a, std::uint32_t b) { return fout(
+ PS2_VU_INLINE std::uint32_t mul(std::uint32_t a, std::uint32_t b) { return fout(fin(a) * fin(b)); }
+ PS2_VU_INLINE std::uint32_t madd(std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return fout(fin(acc) + norm(fin(a) * fin(b))); }
+ PS2_VU_INLINE std::uint32_t msub(std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return fout(fin(acc) - norm(fin(a) * fin(b))); }
+-PS2_VU_INLINE std::uint32_t max(std::uint32_t a, std::uint32_t b) { return fp::max(a, b); }
+-PS2_VU_INLINE std::uint32_t min(std::uint32_t a, std::uint32_t b) { return fp::min(a, b); }
++PS2_VU_INLINE std::uint32_t max(std::uint32_t a, std::uint32_t b) { return fp::vu_max(a, b); }
++PS2_VU_INLINE std::uint32_t min(std::uint32_t a, std::uint32_t b) { return fp::vu_min(a, b); }
+ 
+ typedef std::uint32_t v4u __attribute__((vector_size(16)));
+ typedef std::int32_t v4i __attribute__((vector_size(16)));
+@@ -435,12 +435,11 @@ PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
+ PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
+ PS2_VU_INLINE v4u vmadd(v4u acc, v4u a, v4u b) { return vmaddn(vfix(acc), vfix(a), vfix(b)); }
+ PS2_VU_INLINE v4u vmsub(v4u acc, v4u a, v4u b) { return vmsubn(vfix(acc), vfix(a), vfix(b)); }
++// MAX and MINI order the bits as sign-magnitude integers, denormals whole (fp::vu_key).
+ PS2_VU_INLINE v4i vkey(v4u x) {
+-    const v4u zero = (v4u)((x & 0x7F800000u) == 0u);
+-    const v4u f = (x & ~zero) | (x & 0x80000000u & zero);
+-    const v4i m = (v4i)(f & 0x7FFFFFFFu);
+-    const v4i negative = (v4i)((f & 0x80000000u) != 0u);
+-    return (m & ~negative) | (-m & negative);
++    const v4i m = (v4i)(x & 0x7FFFFFFFu);
++    const v4i negative = (v4i)x >> 31;
++    return m ^ negative;
+ }
+ PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
+     const v4u ge = (v4u)(vkey(a) >= vkey(b));
+diff --git a/runtime/src/vu_jit.cpp b/runtime/src/vu_jit.cpp
+index df038f6..2c4404a 100644
+--- a/runtime/src/vu_jit.cpp
++++ b/runtime/src/vu_jit.cpp
+@@ -199,7 +199,7 @@ enum : std::uint8_t {
+ 
+ enum : std::uint32_t {
+     kVSplat = 0x11, kVExtract = 0x1B, kI32x4Eq = 0x37, kI32x4LtS = 0x39, kI32x4GtS = 0x3B, kI32x4LeS = 0x3D, kI32x4GeS = 0x3F, kF32x4Lt = 0x43,
+-    kF32x4Ge = 0x46, kVAnd = 0x4E, kVAndnot = 0x4F, kVOr = 0x50, kVBitselect = 0x52, kI32x4Neg = 0xA1, kI32x4Add = 0xAE, kI32x4MinS = 0xB6,
++    kF32x4Ge = 0x46, kVAnd = 0x4E, kVAndnot = 0x4F, kVOr = 0x50, kVXor = 0x51, kVBitselect = 0x52, kI32x4Neg = 0xA1, kI32x4Add = 0xAE, kI32x4MinS = 0xB6,
+     kF32x4Add = 0xE4, kF32x4Sub = 0xE5, kF32x4Mul = 0xE6, kI32x4TruncF32x4S = 0xF8, kF32x4ConvertI32x4S = 0xFA,
+ };
+ 
+@@ -546,6 +546,22 @@ private:
+         c_.simd(kVBitselect);
+     }
+ 
++    // MAX and MINI's order: the bits as sign-magnitude integers, denormals whole
++    // (fp::vu_key): magnitude, or its complement when the sign is set.
++    void vkey_raw(std::uint32_t local) {
++        c_.get(local);
++        c_.vsplatc(0x7FFFFFFFu);
++        c_.simd(kVAnd);
++        c_.tee(kV5);
++        c_.vsplatc(0xFFFFFFFFu);
++        c_.simd(kVXor);
++        c_.get(kV5);
++        c_.get(local);
++        c_.vsplatc(0);
++        c_.simd(kI32x4LtS);
++        c_.simd(kVBitselect);
++    }
++
+     void raw_vec(unsigned reg) {
+         if (!reg) {
+             c_.vconst(0, 0, 0, kOne);
+@@ -1163,8 +1179,8 @@ void Translator::upper_pre(const Up &u, bool flags_live) {
+     c_.set(kV3);
+     c_.get(kV2);
+     c_.get(kV3);
+-    vkey_of(kV2);
+-    vkey_of(kV3);
++    vkey_raw(kV2);
++    vkey_raw(kV3);
+     c_.simd(u.kind == Max ? kI32x4GeS : kI32x4LeS);
+     c_.simd(kVBitselect);
+     c_.set(kUv);
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index c8f1731..0a782de 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -154,13 +154,13 @@ UpperOut upper(Vu0Regs &r, std::uint32_t w) {
+         case 0x04: case 0x05: case 0x06: case 0x07: return lanes(fd, dest, true, [&](int i) { return fp::sub(s.w[i], b); });
+         case 0x08: case 0x09: case 0x0A: case 0x0B: return lanes(fd, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], b)); });
+         case 0x0C: case 0x0D: case 0x0E: case 0x0F: return lanes(fd, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], b)); });
+-        case 0x10: case 0x11: case 0x12: case 0x13: return lanes(fd, dest, false, [&](int i) { return fp::max(s.w[i], b); });
+-        case 0x14: case 0x15: case 0x16: case 0x17: return lanes(fd, dest, false, [&](int i) { return fp::min(s.w[i], b); });
++        case 0x10: case 0x11: case 0x12: case 0x13: return lanes(fd, dest, false, [&](int i) { return fp::vu_max(s.w[i], b); });
++        case 0x14: case 0x15: case 0x16: case 0x17: return lanes(fd, dest, false, [&](int i) { return fp::vu_min(s.w[i], b); });
+         case 0x18: case 0x19: case 0x1A: case 0x1B: return lanes(fd, dest, true, [&](int i) { return fp::mul(s.w[i], b); });
+         case 0x1C: return lanes(fd, dest, true, [&](int i) { return fp::mul(s.w[i], r.q); });
+-        case 0x1D: return lanes(fd, dest, false, [&](int i) { return fp::max(s.w[i], r.i); });
++        case 0x1D: return lanes(fd, dest, false, [&](int i) { return fp::vu_max(s.w[i], r.i); });
+         case 0x1E: return lanes(fd, dest, true, [&](int i) { return fp::mul(s.w[i], r.i); });
+-        case 0x1F: return lanes(fd, dest, false, [&](int i) { return fp::min(s.w[i], r.i); });
++        case 0x1F: return lanes(fd, dest, false, [&](int i) { return fp::vu_min(s.w[i], r.i); });
+         case 0x20: return lanes(fd, dest, true, [&](int i) { return fp::add(s.w[i], r.q); });
+         case 0x21: return lanes(fd, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], r.q)); });
+         case 0x22: return lanes(fd, dest, true, [&](int i) { return fp::add(s.w[i], r.i); });
+@@ -172,7 +172,7 @@ UpperOut upper(Vu0Regs &r, std::uint32_t w) {
+         case 0x28: return lanes(fd, dest, true, [&](int i) { return fp::add(s.w[i], t.w[i]); });
+         case 0x29: return lanes(fd, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], t.w[i])); });
+         case 0x2A: return lanes(fd, dest, true, [&](int i) { return fp::mul(s.w[i], t.w[i]); });
+-        case 0x2B: return lanes(fd, dest, false, [&](int i) { return fp::max(s.w[i], t.w[i]); });
++        case 0x2B: return lanes(fd, dest, false, [&](int i) { return fp::vu_max(s.w[i], t.w[i]); });
+         case 0x2C: return lanes(fd, dest, true, [&](int i) { return fp::sub(s.w[i], t.w[i]); });
+         case 0x2D: return lanes(fd, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], t.w[i])); });
+         case 0x2E: {
+@@ -185,7 +185,7 @@ UpperOut upper(Vu0Regs &r, std::uint32_t w) {
+             o.value.w[2] = fp::sub(acc.w[2], fp::mul(s.w[0], t.w[1]));
+             return o;
+         }
+-        case 0x2F: return lanes(fd, dest, false, [&](int i) { return fp::min(s.w[i], t.w[i]); });
++        case 0x2F: return lanes(fd, dest, false, [&](int i) { return fp::vu_min(s.w[i], t.w[i]); });
+         default: return UpperOut{};
+         }
+     }
+@@ -407,8 +407,8 @@ void fast_upper(Vu0Regs &r, const Decoded &d, UpperOut &o) {
+     case kMul: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(s.w[i]) * fin(b[i])); break;
+     case kMadd: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(r.acc.w[i]) + norm(fin(s.w[i]) * fin(b[i]))); break;
+     case kMsub: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(r.acc.w[i]) - norm(fin(s.w[i]) * fin(b[i]))); break;
+-    case kMax: for (int i = 0; i < 4; ++i) o.value.w[i] = fp::max(s.w[i], b[i]); break;
+-    case kMin: for (int i = 0; i < 4; ++i) o.value.w[i] = fp::min(s.w[i], b[i]); break;
++    case kMax: for (int i = 0; i < 4; ++i) o.value.w[i] = fp::vu_max(s.w[i], b[i]); break;
++    case kMin: for (int i = 0; i < 4; ++i) o.value.w[i] = fp::vu_min(s.w[i], b[i]); break;
+     default: break;
+     }
+ }

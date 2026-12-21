@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:41:47 -0500
+Subject: [PATCH] runtime: reach the disc through a DiscSource opener, and
+ record the sectors read with PS2_DISC_TRACE
+
+ps2::set_disc_opener lets a host give disc::open(path) its own source (a size, a reader, a probe):
+the disc in pieces, a subset of its sectors, a card the stdio calls do not reach. Without an opener
+disc::open reads the file with stdio, as before.
+
+With PS2_DISC_TRACE naming a file, every disc::read's sectors are written to it as "<first> <count>"
+lines (clamped to the disc), a run of reads that follow one another merged into one line, the last at
+exit. A host can then ship only the sectors a run reads.
+---
+ runtime/include/ps2/disc.hpp | 32 ++++++++++++++--
+ runtime/src/disc.cpp         | 72 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 101 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/include/ps2/disc.hpp b/runtime/include/ps2/disc.hpp
+index 0f1af64..f013545 100644
+--- a/runtime/include/ps2/disc.hpp
++++ b/runtime/include/ps2/disc.hpp
+@@ -11,15 +11,41 @@ namespace ps2::disc {
+ 
+ inline constexpr std::uint32_t kSector = 2048;
+ 
++using Reader = std::function<std::size_t(std::uint64_t offset, void *out, std::size_t size)>;
++using Probe = std::function<bool(std::uint64_t offset, std::size_t size)>;
++
++}
++
++namespace ps2 {
++
++// Where the disc's bytes come from: its size, a reader (returns the bytes it read; the rest of the
++// request reads as zeros) and an optional probe (whether a range is ready, for a disc that streams in).
++struct DiscSource {
++    std::uint64_t size = 0;
++    disc::Reader read;
++    disc::Probe probe;
++};
++
++// Opens the disc at `path` for disc::open(path); false when it cannot.
++using DiscOpener = std::function<bool(const std::string &path, DiscSource &out)>;
++
++// Replaces how disc::open(path) reaches the disc (a host with its own files: pieces, a subset of the
++// sectors, a memory card). An empty opener restores the default: the file at `path`, read with stdio.
++void set_disc_opener(DiscOpener opener);
++
++}
++
++namespace ps2::disc {
++
+ struct Entry {
+     std::uint32_t sector;
+     std::uint32_t size;
+     bool directory;
+ };
+ 
+-using Reader = std::function<std::size_t(std::uint64_t offset, void *out, std::size_t size)>;
+-using Probe = std::function<bool(std::uint64_t offset, std::size_t size)>;
+-
++// Opens the disc at `path` through the opener set_disc_opener gave, else as a file. With PS2_DISC_TRACE
++// naming a file, the sectors every read asks for are written there as "<first> <count>" lines, reads
++// that follow one another merged into one line.
+ bool open(const std::string &path);
+ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe = {});
+ bool is_open();
+diff --git a/runtime/src/disc.cpp b/runtime/src/disc.cpp
+index 1787a19..ccd15ee 100644
+--- a/runtime/src/disc.cpp
++++ b/runtime/src/disc.cpp
+@@ -4,12 +4,77 @@
+ #include <cctype>
+ #include <cstdio>
+ #include <cstring>
++#include <cstdlib>
+ #include <map>
++#include <mutex>
++
++namespace ps2 {
++
++namespace {
++DiscOpener g_opener;
++}
++
++void set_disc_opener(DiscOpener opener) { g_opener = std::move(opener); }
++
++}
+ 
+ namespace ps2::disc {
+ 
+ namespace {
+ 
++// PS2_DISC_TRACE: the sectors read, a run of reads that follow one another kept as one line until a
++// read elsewhere ends it (and at exit).
++std::mutex g_trace_lock;
++std::FILE *g_trace = nullptr;
++std::uint64_t g_run_first = 0;
++std::uint64_t g_run_end = 0;
++
++void trace_end_run() {
++    if (g_run_end > g_run_first)
++        std::fprintf(g_trace, "%llu %llu\n", static_cast<unsigned long long>(g_run_first),
++                     static_cast<unsigned long long>(g_run_end - g_run_first));
++    std::fflush(g_trace);
++    g_run_first = g_run_end = 0;
++}
++
++void trace_close() {
++    std::lock_guard<std::mutex> lock(g_trace_lock);
++    if (!g_trace) return;
++    trace_end_run();
++    std::fclose(g_trace);
++    g_trace = nullptr;
++}
++
++void trace_open() {
++    static bool checked = false;
++    if (checked) return;
++    checked = true;
++    const char *path = std::getenv("PS2_DISC_TRACE");
++    if (!path || !*path) return;
++    g_trace = std::fopen(path, "w");
++    if (!g_trace) {
++        std::fprintf(stderr, "[disc] cannot write the trace %s\n", path);
++        return;
++    }
++    std::fprintf(g_trace, "# the disc's sectors read: <first> <count>\n");
++    std::atexit(trace_close);
++}
++
++void trace(std::uint64_t first, std::uint64_t count, std::uint64_t sectors) {
++    if (!g_trace) return;
++    const std::uint64_t end = std::min(first + count, sectors);
++    if (first >= end) return;
++    std::lock_guard<std::mutex> lock(g_trace_lock);
++    if (!g_trace) return;
++    if (g_run_end > g_run_first && first >= g_run_first && first <= g_run_end) {
++        g_run_end = std::max(g_run_end, end);
++        return;
++    }
++    trace_end_run();
++    g_run_first = first;
++    g_run_end = end;
++}
++
+ std::FILE *g_file = nullptr;
+ Reader g_reader;
+ Probe g_probe;
+@@ -62,6 +127,11 @@ void index_layer(std::uint32_t pvd_sector, std::uint32_t base) {
+ }
+ 
+ bool open(const std::string &path) {
++    if (g_opener) {
++        DiscSource source;
++        if (!g_opener(path, source) || !source.read) return false;
++        return open(path, source.size, std::move(source.read), std::move(source.probe));
++    }
+     g_file = std::fopen(path.c_str(), "rb");
+     if (!g_file) return false;
+ #if defined(_WIN32)
+@@ -83,6 +153,7 @@ bool open(const std::string &path) {
+ }
+ 
+ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {
++    trace_open();
+     g_reader = std::move(reader);
+     g_probe = std::move(probe);
+     g_size = size;
+@@ -108,6 +179,7 @@ bool is_open() { return static_cast<bool>(g_reader); }
+ 
+ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
+     if (!g_reader) return false;
++    trace(sector, count, g_size / kSector);
+     const std::size_t want = static_cast<std::size_t>(count) * kSector;
+     const std::size_t got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
+     if (got < want) std::memset(static_cast<std::uint8_t *>(out) + got, 0, want - got);
+-- 
+2.43.0
+

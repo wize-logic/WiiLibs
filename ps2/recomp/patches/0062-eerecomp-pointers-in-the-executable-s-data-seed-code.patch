@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 17:46:20 -0500
+Subject: [PATCH] eerecomp: pointers in the executable's data seed code window
+ images as candidates
+
+A program that unpacks most of its code into RAM keeps the virtual tables
+of classes that code defines in the executable's own .data. Calls through
+them reached the window image one exploring round at a time (each a miss
+at a virtual call). Words of the executable's initialised data that point
+into a window image now reach its analysis as candidates, taken only where
+they decode as code, as the image's own data words are.
+---
+ recomp/main.cpp | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/recomp/main.cpp b/recomp/main.cpp
+index fda428e..d74f7a5 100644
+--- a/recomp/main.cpp
++++ b/recomp/main.cpp
+@@ -270,7 +270,21 @@ int main(int argc, char **argv) {
+             // Entry tokens name module positions, and unlike a relocatable
+             // module this image occupies a real address.
+             for (const std::uint32_t entry : window_offsets[o.name]) seeds.push_back(o.base + entry);
+-            programs.push_back(analyse(images.back(), seeds, {}));
++            // The executable's own data holds pointers into code it loads
++            // (virtual tables of classes the loaded code defines): candidates,
++            // taken if they decode, like the image's own data words.
++            std::vector<std::uint32_t> pointers;
++            for (const auto &segment : image.segments()) {
++                const std::size_t n = std::min<std::size_t>(segment.bytes.size(), segment.initialized_size);
++                for (std::size_t at = 0; at + 4 <= n; at += 4) {
++                    std::uint32_t word = 0;
++                    std::memcpy(&word, segment.bytes.data() + at, 4);
++                    if (word - o.base < o.size && !(word & 3u)) pointers.push_back(word);
++                }
++            }
++            std::sort(pointers.begin(), pointers.end());
++            pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
++            programs.push_back(analyse(images.back(), seeds, {}, pointers));
+             overlay_code += code_size(programs.back());
+             translations.push_back({&images.back(), &programs.back(), nullptr, "m_" + o.name + "_", false, o.name, o.size,
+                                     checks_for_window(o, programs.back()), true, o.base});

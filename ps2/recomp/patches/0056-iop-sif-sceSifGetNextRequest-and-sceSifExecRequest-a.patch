@@ -1,0 +1,103 @@
+From adaa12553a8078d5e66cd397f43eed56eb55d3e8 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 16:08:43 -0500
+Subject: [PATCH 56/58] iop/sif: sceSifGetNextRequest and sceSifExecRequest; a
+ call wakes a sleeping queue thread
+
+An RPC server with its own loop registers a queue, sleeps, and on waking takes requests with sceSifGetNextRequest and runs them with sceSifExecRequest. sifcmd wakes the queue's thread when a call arrives (iWakeupThread); the call was queued and never served.
+---
+ runtime/src/iop/sif.cpp | 57 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/runtime/src/iop/sif.cpp b/runtime/src/iop/sif.cpp
+index 710e6b3..dbd7d69 100644
+--- a/runtime/src/iop/sif.cpp
++++ b/runtime/src/iop/sif.cpp
+@@ -125,6 +125,16 @@ void deliver_request(std::uint32_t queue) {
+     if (th && th->status == iop::kernel::kWait && th->wait == iop::kernel::kWaitRpc) {
+         iop::kernel::wake(*th, 0);
+         iop::kernel::reschedule();
++    } else if (th) {
++        // A server that runs its own loop (sceSifGetNextRequest and
++        // sceSifExecRequest) sleeps between requests: sifcmd wakes the queue's
++        // thread as iWakeupThread does.
++        if (th->status == iop::kernel::kWait && th->wait == iop::kernel::kWaitSleep) {
++            iop::kernel::wake(*th, 0);
++            iop::kernel::reschedule();
++        } else {
++            ++th->wakeups;
++        }
+     }
+ }
+ 
+@@ -357,6 +367,21 @@ void rpc_finish(iop::Cpu &c) {
+     c.npc = c.pc + 4;
+ }
+ 
++// sceSifExecRequest runs one request like sceSifRpcLoop does, then returns to
++// its caller instead of waiting for the next one.
++std::uint32_t g_exec_finish_stub = 0;
++std::map<int, std::uint32_t> g_exec_return;
++
++void exec_finish(iop::Cpu &c) {
++    iop::kernel::Thread *t = iop::kernel::current();
++    if (!t) return;
++    const std::uint32_t back = g_exec_return[t->id];
++    g_exec_return.erase(t->id);
++    rpc_finish(c);
++    c.pc = back;
++    c.npc = c.pc + 4;
++}
++
+ void install_iop_side() {
+     iop::kernel::register_job(iop::kernel::kJobSifDmaCallback, [](const iop::kernel::Job &j) { iop::kernel::call_guest(j.a, j.b); });
+     iop::kernel::register_job(iop::kernel::kJobSifReply, [](const iop::kernel::Job &) {
+@@ -367,6 +392,7 @@ void install_iop_side() {
+     });
+     g_loop_stub = iop::kernel::hle_stub(rpc_loop);
+     g_finish_stub = iop::kernel::hle_stub(rpc_finish);
++    g_exec_finish_stub = iop::kernel::hle_stub(exec_finish);
+ 
+     iop::kernel::register_hle_library("sifman", 0x0101);
+     def("sifman", 4, "sceSifDma2Init", [](iop::Cpu &c) { c.r[2] = 0; });
+@@ -476,6 +502,37 @@ void install_iop_side() {
+         g_queue_threads[arg(c, 0)] = static_cast<int>(arg(c, 1));
+         c.r[2] = 0;
+     });
++    // A server thread with a loop of its own takes requests one at a time:
++    // sceSifGetNextRequest answers the server data of the first one waiting
++    // (0 when none waits), sceSifExecRequest runs it and sends the reply.
++    def("sifcmd", 20, "sceSifGetNextRequest", [](iop::Cpu &c) {
++        const auto &queue = g_requests[arg(c, 0)];
++        c.r[2] = 0;
++        if (queue.empty()) return;
++        const auto it = g_servers.find(queue.front().call.server_data ^ kServerXor);
++        if (it != g_servers.end()) c.r[2] = it->second.sd;
++    });
++    def("sifcmd", 21, "sceSifExecRequest", [](iop::Cpu &c) {
++        iop::kernel::Thread *t = iop::kernel::current();
++        const std::uint32_t sd = arg(c, 0);
++        const auto server = std::find_if(g_servers.begin(), g_servers.end(), [sd](const auto &s) { return s.second.sd == sd; });
++        c.r[2] = 0;
++        if (!t || server == g_servers.end() || g_requests[server->second.queue].empty()) return;
++        auto &queue = g_requests[server->second.queue];
++        const Request request = queue.front();
++        queue.pop_front();
++        const Server &s = server->second;
++        if (s.buf && !request.data.empty()) std::memcpy(iop::ram_ptr(s.buf), request.data.data(), request.data.size());
++        t->rpc_server = server->first;
++        g_held_calls[server->first] = request.call;
++        g_exec_return[t->id] = c.r[31];
++        c.r[4] = request.call.rpc_number;
++        c.r[5] = s.buf;
++        c.r[6] = request.size;
++        c.r[31] = g_exec_finish_stub;
++        c.pc = s.func;
++        c.npc = c.pc + 4;
++    });
+     def("sifcmd", 22, "sceSifRpcLoop", [](iop::Cpu &c) {
+         iop::kernel::Thread *t = iop::kernel::current();
+         if (t) t->rpc_queue = arg(c, 0);
+-- 
+2.43.0
+

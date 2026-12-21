@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 15:40:31 -0500
+Subject: [PATCH] runtime: load the executable from memory too
+
+load_elf(data, size, entry) takes an executable already read (from the disc
+image, on a port that has no file of it); the path form reads the file and
+calls it. A program header past the end of the data, or a segment whose offset
+and size run past it (also when their sum wraps), now fails the load instead of
+reading beyond the buffer.
+---
+ runtime/include/ps2/system.hpp |  2 ++
+ runtime/src/system.cpp         | 11 +++++++++--
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index f447223..615eb6e 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -88,6 +88,8 @@ void request_iop_sync();
+ void sync_iop();
+ 
+ bool load_elf(const std::string &path, std::uint32_t &entry);
++// The same from an executable already in memory (read from the disc image, for a port without the file).
++bool load_elf(const std::uint8_t *data, std::size_t size, std::uint32_t &entry);
+ void boot(std::uint32_t entry, const std::vector<std::string> &args);
+ int run();
+ void halt(const std::string &reason);
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 2256094..965270d 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -32,6 +32,7 @@
+ #include <fstream>
+ #include <cstdlib>
+ #include <iterator>
++#include <span>
+ #include <mutex>
+ #include <stdexcept>
+ 
+@@ -369,6 +370,11 @@ bool load_elf(const std::string &path, std::uint32_t &entry) {
+     std::ifstream file(path, std::ios::binary);
+     if (!file) return false;
+     const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(file), {}};
++    return load_elf(data.data(), data.size(), entry);
++}
++
++bool load_elf(const std::uint8_t *bytes, std::size_t size, std::uint32_t &entry) {
++    const std::span<const std::uint8_t> data(bytes, size);
+     if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0) return false;
+     const auto u32 = [&](std::size_t o) { return load<std::uint32_t>(data.data() + o); };
+     const auto u16 = [&](std::size_t o) { return load<std::uint16_t>(data.data() + o); };
+@@ -380,10 +386,11 @@ bool load_elf(const std::string &path, std::uint32_t &entry) {
+     // and every segment's contents are copied after.
+     for (int pass = 0; pass < 2; ++pass) {
+         for (std::uint32_t i = 0; i < u16(44); ++i) {
+-            const std::size_t ph = phoff + i * u16(42);
++            const std::size_t ph = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(i) * u16(42);
++            if (ph + 32 > data.size()) return false;
+             if (u32(ph) != 1) continue;
+             const std::uint32_t offset = u32(ph + 4), filesz = u32(ph + 16), memsz = u32(ph + 20);
+-            if (offset + filesz > data.size() || filesz > memsz) return false;
++            if (offset > data.size() || filesz > data.size() - offset || filesz > memsz) return false;
+             if (const std::uint32_t at = u32(ph + 8); (at >> 14) == (kScratchpadBase >> 14)) {
+                 const std::uint32_t start = at & (kScratchpadSize - 1);
+                 if (start + memsz > kScratchpadSize) return false;
+-- 
+2.43.0
+

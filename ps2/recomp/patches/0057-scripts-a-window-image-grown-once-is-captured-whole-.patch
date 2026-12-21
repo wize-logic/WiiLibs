@@ -1,0 +1,30 @@
+From 8af212839de268d771d73596a3559c5479dd90a5 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 16:08:43 -0500
+Subject: [PATCH 57/58] scripts: a window image grown once is captured whole
+ again
+
+---
+ scripts/windows.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/windows.py b/scripts/windows.py
+index a752417..79fc979 100644
+--- a/scripts/windows.py
++++ b/scripts/windows.py
+@@ -118,7 +118,11 @@ def main() -> None:
+         pcs = [int(t, 16) for t in tokens if ':' not in t]
+         for k, (base, size) in enumerate(spans):
+             whole = extent(dump, base, cap=0x800000)
+-            if any(base + size <= pc < base + whole for pc in pcs):
++            # An image grown once stays grown, so the next capture of the
++            # window is not a smaller copy of it.
++            grown = [os.path.getsize(os.path.join(outdir, f)) for f in os.listdir(outdir)
++                     if f.startswith('%08X_' % base) and f.endswith('.bin')] if os.path.isdir(outdir) else []
++            if any(base + size <= pc < base + whole for pc in pcs) or max(grown + [0]) > size:
+                 spans[k] = (base, whole)
+         spans += loaded(elf, dump, spans, tokens)
+     for base, size in spans:
+-- 
+2.43.0
+

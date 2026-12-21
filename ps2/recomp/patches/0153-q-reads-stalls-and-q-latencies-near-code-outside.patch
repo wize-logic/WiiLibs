@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 21:21:13 -0500
+Subject: [PATCH] vurecomp: Q reads, stalls and Q latencies near code outside a
+ program are asked of the micro memory as it is
+
+The interpreter decides whether a Q in flight has landed at a read (q_read_kind: every branch in the micro
+memory), how long a pair stalls (the eight pairs before it) and a DIV's latency (the pairs around it) from
+the memory as it is. vurecomp decided them from the recorded copy, whose pairs outside the program (not in
+its key) can differ when it runs: Tekken 5's vertex program entered at 0x2800 wrote vertices scaled by
+another Q than the interpreter's, and 235 of them over 4200 frames reached the GS as XYZF3 instead of
+XYZF2. Every Q read now asks vu::read_q_at when a Q is in flight, a stall or latency whose pairs are not
+all the program's asks vu::stall_at or vu::q_delay_at, and a Q in flight lands when any program ends.
+---
+ recomp/vurecomp.cpp            | 29 +++++++++++++++++++----------
+ runtime/include/ps2/vu_ops.hpp |  5 +++++
+ runtime/src/vu_micro.cpp       |  8 ++++++++
+ 3 files changed, 32 insertions(+), 10 deletions(-)
+
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index cdc766a..ec9d38c 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -510,6 +510,13 @@ bool o_guard(const Program &p, const std::vector<std::uint32_t> &pcs) {
+ std::string generate(const Program &p, std::string &name) {
+     const std::vector<std::uint32_t> pcs = ps2::vu::reachable(p.code.data(), kMask, p.entry);
+     std::set<std::uint32_t> in(pcs.begin(), pcs.end());
++    // whether the pairs from a to b (a straight run, wrapping) all belong to the program
++    const auto inside = [&](std::uint32_t a, std::uint32_t b) {
++        for (std::uint32_t at = a & kMask;; at = (at + 8u) & kMask) {
++            if (!in.count(at)) return false;
++            if (at == (b & kMask)) return true;
++        }
++    };
+     std::map<std::uint32_t, Lower> lowers;
+     bool any_status = false, any_flags = false, any_q = false, any_clip = false;
+     for (std::uint32_t pc : pcs) {
+@@ -518,7 +525,9 @@ std::string generate(const Program &p, std::string &name) {
+         if (!(hi & 0x80000000u)) l = lower(lo, pc);
+         if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, pc)) l.supported = false;
+         for (const std::uint32_t latency : {7u, 13u})
+-            replace_all(l.code, std::format("fl.end_q(r, qb, {}u)", latency), std::format("fl.end_q(r, qb, {}u)", ps2::vu::q_delay(p.code.data(), kMask, pc, latency)));
++            replace_all(l.code, std::format("fl.end_q(r, qb, {}u)", latency),
++                        inside(pc - 24u, pc + latency * 8u) ? std::format("fl.end_q(r, qb, {}u)", ps2::vu::q_delay(p.code.data(), kMask, pc, latency))
++                                                            : std::format("fl.end_q(r, qb, vu::q_delay_at({}u, {}u))", pc, latency));
+         any_status = any_status || l.reads_status;
+         any_flags = any_flags || l.reads_flags;
+         any_q = any_q || l.code.find("fl.end_q(") != std::string::npos;
+@@ -632,13 +641,14 @@ std::string generate(const Program &p, std::string &name) {
+         if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
+         o += std::format("{}: {{ ++fl.t; ", label(pc));
+         // waits count toward the clip flags only
+-        if (any_clip)
+-            if (const std::uint32_t wait = ps2::vu::stall(p.code.data(), kMask, pc)) o += std::format("fl.stalls += {}u; ", wait);
+-        if (any_q && ps2::vu::reads_q(hi)) {
+-            const ps2::vu::QRead kind = ps2::vu::q_read_kind(p.code.data(), kMask, pc);
+-            if (kind == ps2::vu::kQNew) o += "fl.flush_q(r); ";
+-            else if (kind == ps2::vu::kQDynamic) o += "fl.sync_q(r); ";
++        // The interpreter's analyses read the micro memory around pc (stall: the eight pairs before it; a Q
++        // read: every branch in the memory): the recorded copy holds for the pairs of the program (its key),
++        // anything else is asked of the memory as it is now.
++        if (any_clip) {
++            if (!inside(pc - 64u, pc)) o += std::format("fl.stalls += vu::stall_at({}u); ", pc);
++            else if (const std::uint32_t wait = ps2::vu::stall(p.code.data(), kMask, pc)) o += std::format("fl.stalls += {}u; ", wait);
+         }
++        if (ps2::vu::reads_q(hi)) o += std::format("if (fl.q_pending) vu::read_q_at(fl, r, {}u); ", pc);
+         o += body;
+         const int lower_write = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
+         if (lower_write >= 0 && shadowed.count(lower_write)) o += std::format("{} = vfix(vload({})); ", shadow(lower_write), raw(lower_write));
+@@ -671,9 +681,8 @@ std::string generate(const Program &p, std::string &name) {
+         o += "    default: break;\n    }\n";
+     }
+     o += "    vu::interpret(1, jpc);\n    return;\n}\n\n";
+-    if (any_q) {
+-        replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+-    }
++    // a Q in flight, this program's or one passed on to it, lands when the program ends
++    replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+     // what runs on from here (the program at the target, or the interpreter) takes the pipelines as they are
+     replace_all(o, "vu::interpret(", "vu::pass_pipe(fl); vu::interpret(");
+     return local_vi(o);
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 8cef8a9..fe341d0 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -614,6 +614,11 @@ namespace ps2::vu {
+ void pass_pipe(const vuops::FlagPipe &pipe);
+ // The pipelines passed on, else fresh ones from the registers.
+ void take_pipe(vuops::FlagPipe &pipe, const Vu0Regs &r);
++// The interpreter's analyses of VU1's micro memory as it is now, for a compiled program near code outside it:
++// a Q read at pc (the Q in flight lands or not), the cycles the pair at pc waits, a Q latency in pairs.
++void read_q_at(vuops::FlagPipe &pipe, Vu0Regs &r, std::uint32_t pc);
++std::uint32_t stall_at(std::uint32_t pc);
++std::uint32_t q_delay_at(std::uint32_t pc, std::uint32_t latency);
+ 
+ }
+ 
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index d43d591..742c3cd 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -913,6 +913,14 @@ void take_pipe(vuops::FlagPipe &pipe, const Vu0Regs &r) {
+     }
+ }
+ 
++void read_q_at(vuops::FlagPipe &pipe, Vu0Regs &r, std::uint32_t pc) {
++    read_q(unit_of(1), pipe, r, pc & 16383u, load<std::uint32_t>(g_vu1_code + (pc & 16383u) + 4));
++}
++
++std::uint32_t stall_at(std::uint32_t pc) { return stall_of(unit_of(1), pc & 16383u); }
++
++std::uint32_t q_delay_at(std::uint32_t pc, std::uint32_t latency) { return q_delay_of(unit_of(1), pc & 16383u, latency); }
++
+ bool flags_used(int unit) {
+     if (g_scan[unit & 1]) {
+         const Unit u = unit_of(unit & 1);

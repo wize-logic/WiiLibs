@@ -1,0 +1,85 @@
+From e665c412a6fa46ea1fb8ec97fd70bc72d61e97ba Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 16:08:43 -0500
+Subject: [PATCH 55/58] eerecomp: pointers in code window images seed the
+ program as candidates
+
+Code loaded beside the program keeps pointers to the program's functions in its data (virtual tables, callbacks). They are passed to the analysis as candidates, taken only where they decode as code, like the program's own data words.
+---
+ recomp/analysis.cpp |  4 +++-
+ recomp/analysis.hpp |  5 ++++-
+ recomp/main.cpp     | 19 ++++++++++++++++---
+ 3 files changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/recomp/analysis.cpp b/recomp/analysis.cpp
+index e8b5fdf..23912f1 100644
+--- a/recomp/analysis.cpp
++++ b/recomp/analysis.cpp
+@@ -203,7 +203,8 @@ std::vector<std::uint32_t> frame_starts(const Image &image, std::uint32_t begin,
+ 
+ }
+ 
+-Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic) {
++Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic,
++                const std::vector<std::uint32_t> &outside) {
+     Program p;
+     p.dynamic = dynamic;
+     p.base = UINT32_MAX;
+@@ -239,6 +240,7 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
+         candidates.insert(candidates.end(), branches.begin(), branches.end());
+         const std::vector<std::uint32_t> frames = frame_starts(image, text_begin, text_end);
+         candidates.insert(candidates.end(), frames.begin(), frames.end());
++        candidates.insert(candidates.end(), outside.begin(), outside.end());
+         for (const auto &segment : image.segments())
+             for (std::size_t offset = 0; offset + 4 <= segment.bytes.size(); offset += 4)
+                 candidates.push_back(*image.word(segment.address + static_cast<std::uint32_t>(offset)));
+diff --git a/recomp/analysis.hpp b/recomp/analysis.hpp
+index a376d0e..10fbfa2 100644
+--- a/recomp/analysis.hpp
++++ b/recomp/analysis.hpp
+@@ -23,6 +23,9 @@ struct Program {
+     }
+ };
+ 
+-Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic = {});
++// candidates are words that may point at code (data of images loaded beside
++// this one): each is taken only if it decodes as code, like the image's own.
++Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic = {},
++                const std::vector<std::uint32_t> &candidates = {});
+ 
+ }
+diff --git a/recomp/main.cpp b/recomp/main.cpp
+index bf0e033..fda428e 100644
+--- a/recomp/main.cpp
++++ b/recomp/main.cpp
+@@ -284,11 +284,24 @@ int main(int argc, char **argv) {
+         }
+         // Window code jumps into the program at places the program may reach
+         // only through pointers, if at all: entry points of it all the same.
+-        if (!called_out.empty()) {
++        // The images' data holds pointers into the program too (virtual
++        // tables of code loaded beside it): candidates, taken if they decode.
++        std::vector<std::uint32_t> pointers;
++        for (const Snr2Module &o : overlays)
++            for (std::uint32_t at = 0; at + 4 <= o.size; at += 4) {
++                std::uint32_t word = 0;
++                std::memcpy(&word, o.bytes.data() + at, 4);
++                if (word >= program.base && word < program.end && !(word & 3u) && !program.entries.count(word)) pointers.push_back(word);
++            }
++        std::sort(pointers.begin(), pointers.end());
++        pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
++        if (!called_out.empty() || !pointers.empty()) {
+             std::vector<std::uint32_t> seeds = entries.main;
+             seeds.insert(seeds.end(), called_out.begin(), called_out.end());
+-            program = analyse(image, seeds, dynamic_sites(imports));
+-            std::printf("%zu entry points of the program called from code windows\n", called_out.size());
++            const std::size_t before = program.entries.size();
++            program = analyse(image, seeds, dynamic_sites(imports), pointers);
++            std::printf("%zu entry points of the program called from code windows, %zu entry points in all (%zu before)\n", called_out.size(),
++                        program.entries.size(), before);
+         }
+         if (!overlays.empty()) {
+             std::size_t called_entries = 0;
+-- 
+2.43.0
+

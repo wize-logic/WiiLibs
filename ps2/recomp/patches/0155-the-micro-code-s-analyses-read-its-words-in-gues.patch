@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 23:33:30 -0500
+Subject: [PATCH] vu: the micro code's analyses read its words in guest order
+
+reachable, program_key, stall, q_delay, q_read_kind and the branch checks read the micro memory's words with
+memcpy, in host order. The memory holds them in guest order (patch 0022), so on a big-endian host they
+decoded other instructions: the interpreter's stalls and Q reads followed the wrong pairs, and no program key
+matched vurecomp's, so the Wii never ran a compiled VU1 program. They read with load<> now, as the
+interpreter's decoder does; vurecomp's word() too.
+---
+ recomp/vurecomp.cpp            |  4 +---
+ runtime/include/ps2/vu_ops.hpp | 28 ++++++++++++++--------------
+ 2 files changed, 15 insertions(+), 17 deletions(-)
+
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index ec9d38c..6317584 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -26,9 +26,7 @@ struct Program {
+ };
+ 
+ std::uint32_t word(const std::vector<std::uint8_t> &code, std::uint32_t at) {
+-    std::uint32_t v;
+-    std::memcpy(&v, code.data() + (at & kMask), 4);
+-    return v;
++    return ps2::load<std::uint32_t>(code.data() + (at & kMask));
+ }
+ 
+ std::string label(std::uint32_t pc) { return std::format("L_{:04X}", pc); }
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index b3638c1..fed7f5f 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -45,10 +45,10 @@ inline bool is_branch(std::uint32_t lo) {
+ }
+ inline bool branch_in_delay_slot(const std::uint8_t *code, std::uint32_t mask, std::uint32_t pc) {
+     std::uint32_t lo, hi, next_lo, next_hi;
+-    std::memcpy(&lo, code + (pc & mask), 4);
+-    std::memcpy(&hi, code + ((pc + 4u) & mask), 4);
+-    std::memcpy(&next_lo, code + ((pc + 8u) & mask), 4);
+-    std::memcpy(&next_hi, code + ((pc + 12u) & mask), 4);
++    lo = ps2::load<std::uint32_t>(code + (pc & mask));
++    hi = ps2::load<std::uint32_t>(code + ((pc + 4u) & mask));
++    next_lo = ps2::load<std::uint32_t>(code + ((pc + 8u) & mask));
++    next_hi = ps2::load<std::uint32_t>(code + ((pc + 12u) & mask));
+     return !(hi & 0x80000000u) && is_branch(lo) && !(next_hi & 0x80000000u) && is_branch(next_lo);
+ }
+ inline bool is_jump_register(std::uint32_t lo) { return lower_major(lo) == 0x24 || lower_major(lo) == 0x25; }
+@@ -73,8 +73,8 @@ inline std::vector<std::uint32_t> reachable(const std::uint8_t *code, std::uint3
+             if (stop_after == 0) break;
+             if (stop_after > 0) --stop_after;
+             std::uint32_t lo, hi;
+-            std::memcpy(&lo, code + pc, 4);
+-            std::memcpy(&hi, code + pc + 4, 4);
++            lo = ps2::load<std::uint32_t>(code + pc);
++            hi = ps2::load<std::uint32_t>(code + pc + 4);
+             if (hi & 0x40000000u) stop_after = 0;
+             if (!(hi & 0x80000000u) && is_branch(lo)) {
+                 if (!is_jump_register(lo)) work.push_back(branch_target(lo, pc, mask));
+@@ -206,8 +206,8 @@ inline std::uint32_t q_delay(const std::uint8_t *code, std::uint32_t mask, std::
+     for (int k = -3; k <= static_cast<int>(latency); ++k) {
+         const std::uint32_t at = (pc + static_cast<std::uint32_t>(k) * 8u) & mask;
+         std::uint32_t lo, hi;
+-        std::memcpy(&lo, code + at, 4);
+-        std::memcpy(&hi, code + at + 4, 4);
++        lo = ps2::load<std::uint32_t>(code + at);
++        hi = ps2::load<std::uint32_t>(code + at + 4);
+         const VfUse u = vf_use(lo, hi);
+         cycle = issue(u, cycle + 1u, ready, vi_ready);
+         if (k == 0) issued = cycle;
+@@ -227,8 +227,8 @@ inline std::uint32_t stall(const std::uint8_t *code, std::uint32_t mask, std::ui
+     for (int k = -8; k <= 0; ++k) {
+         const std::uint32_t at = (pc + static_cast<std::uint32_t>(k) * 8u) & mask;
+         std::uint32_t lo, hi;
+-        std::memcpy(&lo, code + at, 4);
+-        std::memcpy(&hi, code + at + 4, 4);
++        lo = ps2::load<std::uint32_t>(code + at);
++        hi = ps2::load<std::uint32_t>(code + at + 4);
+         const VfUse u = vf_use(lo, hi);
+         const std::uint32_t issued = issue(u, cycle + 1u, ready, vi_ready);
+         if (k == 0) return issued - (cycle + 1u);
+@@ -263,8 +263,8 @@ enum QRead : std::uint8_t { kQDynamic, kQNew, kQOld };
+ 
+ inline QRead q_read_kind(const std::uint8_t *code, std::uint32_t mask, std::uint32_t pc) {
+     const auto load = [&](std::uint32_t a, std::uint32_t &lo, std::uint32_t &hi) {
+-        std::memcpy(&lo, code + (a & mask), 4);
+-        std::memcpy(&hi, code + (a & mask) + 4, 4);
++        lo = ps2::load<std::uint32_t>(code + (a & mask));
++        hi = ps2::load<std::uint32_t>(code + (a & mask) + 4);
+     };
+     {
+         std::uint32_t lo, hi;
+@@ -346,8 +346,8 @@ inline std::uint64_t program_key(const std::uint8_t *code, const std::vector<std
+     };
+     for (std::uint32_t pc : pcs) {
+         std::uint32_t lo, hi;
+-        std::memcpy(&lo, code + pc, 4);
+-        std::memcpy(&hi, code + pc + 4, 4);
++        lo = ps2::load<std::uint32_t>(code + pc);
++        hi = ps2::load<std::uint32_t>(code + pc + 4);
+         mix(pc);
+         mix(lo);
+         mix(hi);
