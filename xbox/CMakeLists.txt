@@ -4,3 +4,5 @@
 # after the general tests. Order matters only for dependencies.
 add_subdirectory(gpu)      # wl_xbox, wl_xbox_gx: the NV2A and its draws on GX
 add_subdirectory(apu)      # wl_xboxapu: the MCPX's audio processor and AC'97
+add_subdirectory(runtime)  # wl_xboxrt, wl_xboxrt_boot, wl_xboxrt_main: the recompiled title's machine
+add_subdirectory(kernel)   # wl_xboxkrnl: the Xbox kernel's exports
