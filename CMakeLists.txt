@@ -72,4 +72,8 @@ if(WL_BUILD_TESTS AND NOT WL_PLATFORM STREQUAL "wii")
         # so not under the ppc-be emulator
         add_subdirectory(tests/tools)
     endif()
+elseif(WL_BUILD_TESTS)
+    # the Wii: the on-console runner, run in Dolphin (ctest -L dolphin)
+    include(CTest)
+    add_subdirectory(tests/console)
 endif()
