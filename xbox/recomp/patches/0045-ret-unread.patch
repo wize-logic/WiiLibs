@@ -1,0 +1,551 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 09:36:50 -0500
+Subject: [PATCH] recomp: --ret-unread pushes no return address for a callee
+ that never reads it
+
+x86's `call` pushes the address of the next instruction, and the lifter
+writes it: PUSH32(esp, 0x...u) before every direct call, a byte-reversed
+store through the address transform on a big-endian host (in code built
+for size a call of its own, which clobbers every volatile register). A
+function compiled from C reads that word only to return, and the lifter's
+`ret` (esp += 4 + n; return) never reads it.
+
+With --ret-unread (with --stack-locals; off by default) a direct call to a
+function that neither reads nor writes its return address, nor does
+anything it calls, moves esp only: `esp -= 4;`. stack_locals.ret_unread
+finds them with the walk arg_windows makes: the walk follows the function
+to its end (no tail jump, no address in its arguments' part of the frame
+given to a callee, no frame read through an inherited ebp), none of its own
+accesses (a push and a pop included) touches the four bytes at its entry
+esp, and every call it makes is to a function whose reach is known and
+stops below them. The reach of a function is how far above its entry esp it
+and everything it calls may touch, a least fixpoint over the call sites
+(arg_windows counts a function's own accesses only); an indirect call, a
+call by address, a callee given a frame address or one the walk does not
+follow has none. The SEH prolog, the alloca probe and `mov eax, [esp]` keep
+their return addresses, and so do their callers when the callee's reach
+covers theirs.
+
+The rewrite is the last text pass of finish_function (elide_ret_pushes), so
+the other passes see the call as before. The guest stack then no longer
+holds those return addresses: a stack walk for a crash report finds fewer
+of them.
+
+BatchTranslator.finish_pending's whole-program part is now
+FunctionTranslator.analyse_pending, so a harness that lifts functions one
+by one can run the same analyses.
+
+test_ret_unread.py lifts small functions (one that reads its return
+address, writes it, pops it, a callee reading past its arguments into its
+caller's return address, directly and through a callee, an indirect call,
+a tail jump, an argument address passed on, recursion), looks at which
+count and at the text, and compiles and runs four programs with the pushes
+and without, alone and through every pass finish_function runs.
+---
+ tools/recomp/__main__.py        |   5 +
+ tools/recomp/stack_locals.py    | 107 +++++++++++++++-
+ tools/recomp/test_ret_unread.py | 216 ++++++++++++++++++++++++++++++++
+ tools/recomp/translator.py      |  67 ++++++----
+ 4 files changed, 371 insertions(+), 24 deletions(-)
+ create mode 100644 tools/recomp/test_ret_unread.py
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+index cad1535..b914e58 100644
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -356,6 +356,10 @@ def main():
+                         help="With --stack-locals: a slot pushes and pops reach (a saved register) "
+                              "may be kept in a local too; the push and the pop move esp only "
+                              "(stack_locals.Frames)")
++    parser.add_argument("--ret-unread", action="store_true",
++                        help="With --stack-locals: a direct call to a function that neither reads "
++                             "nor writes its return address, nor does anything it calls, moves "
++                             "esp only instead of pushing it (stack_locals.ret_unread)")
+     parser.add_argument("--seh-prolog", metavar="ADDR",
+                         help="Address of __SEH_prolog (hex). Auto-detected if omitted")
+     parser.add_argument("--seh-epilog", metavar="ADDR",
+@@ -450,6 +454,7 @@ def main():
+     translator.translator.stack_align = args.stack_align
+     translator.translator.stack_alloca = args.stack_alloca
+     translator.translator.stack_saves = args.stack_saves
++    translator.translator.ret_unread = args.ret_unread
+     translator.translator.mem_disp = args.mem_disp
+     translator.translator.stack_disp = args.stack_disp
+ 
+diff --git a/tools/recomp/stack_locals.py b/tools/recomp/stack_locals.py
+index 0b52f01..f3c1f7b 100644
+--- a/tools/recomp/stack_locals.py
++++ b/tools/recomp/stack_locals.py
+@@ -74,7 +74,8 @@ from .x87_locals import (_NotLocal, _items, _match_paren, _nodes, _function_boun
+                          _calls, _reg_written, _TRANSPARENT, _KEYWORDS, _FP_MACROS)
+ from .preserve import NEVER, _address_taken
+ 
+-__all__ = ["localise_stack", "ret_deltas", "arg_windows", "alloca_probes", "Frames", "STACK_LOCALS_PREFIX"]
++__all__ = ["localise_stack", "ret_deltas", "arg_windows", "ret_unread", "elide_ret_pushes", "alloca_probes", "Frames",
++           "STACK_LOCALS_PREFIX"]
+ 
+ STACK_LOCALS_PREFIX = "_sl_"
+ 
+@@ -378,6 +379,7 @@ class _Walk:
+         self.windows = windows or {}
+         self.carry = False
+         self.call_tops = {}       # node -> for each call in it, entry esp + what of the frame the callee may reach (None: all)
++        self.call_sites = []      # each call: (entry esp + its offset or None, callee name or None, a frame address given)
+         self.args_escape = False  # an address in the arguments (or one not known) went to a callee
+         self.record = False
+         self.prologue = False
+@@ -735,6 +737,7 @@ class _Walk:
+         if self.record:
+             self.call_tops.setdefault(self.node, []).append(
+                 None if escaped or st.off is None or window is None else st.off + window)
++            self.call_sites.append((st.off, callee, escaped))
+         if callee is None:
+             m = re.fullmatch(r"(RECOMP_ICALL_SAFE(?:_AT)?(?:_CC)?|RECOMP_ITAIL)\s*\(", t[:t.find("(") + 1])
+             if m:
+@@ -912,6 +915,108 @@ def arg_windows(functions, summaries=None, kept=None, deltas=None, carry=False,
+     return out
+ 
+ 
++# How far above its entry esp a function's reach may go before ret_unread
++# gives up on it (a call made above the entry esp, in a cycle, would grow it
++# without end).
++_REACH_CAP = 0x10000
++
++
++def ret_unread(functions, summaries=None, kept=None, deltas=None, carry=False, frames=None):
++    """The names of the functions that neither read nor write their return
++    address, nor does anything they call: a direct call to one need not
++    store it (--ret-unread). x86's `call` pushes the address of the next
++    instruction, but a function compiled from C reads it only to return
++    (`ret`, which the lifter writes as `esp += 4 + n; return`: a C return,
++    the address never read). Code that does read it -- the SEH prolog, the
++    alloca probe, `mov eax, [esp]` to learn where it was called from, a
++    callee given the function's frame -- keeps it.
++
++    A function counts when the walk follows it to the end (as arg_windows:
++    no tail jump, no address in its arguments' part of the frame given to a
++    callee, no frame read through an inherited ebp), none of its own
++    accesses (a push and a pop included) touches the four bytes at its
++    entry esp, and every call it makes is to a function whose reach is
++    known and stops below them. The reach of a function is how many bytes
++    above its entry esp it and everything it calls may touch: its own
++    accesses (its return address and arguments), and for each call the
++    callee's reach from where esp is at the call, a least fixpoint over the
++    calls (arg_windows counts a function's own accesses only). A call with
++    no callee by name (an indirect call, one by address), a callee given a
++    frame address, or a callee the walk does not follow, has no known reach.
++
++    What it assumes beyond what the walk assumes: nothing else reads the
++    slot below a caller's esp after a call returns (the dead frame), and
++    nothing that is not guest code needs the return addresses on the stack
++    (a stack walk for a crash report or a frozen thread finds fewer of them:
++    the calls to these functions leave the slot as it was)."""
++    info = {}
++    for name, lines in functions.items():
++        if any(_TAIL.search(line) for line in lines):
++            continue
++        try:
++            walk = _analyse(lines, summaries or {}, kept or {}, deltas or {}, None, carry, frames or Frames())[0]
++        except _NotLocal:
++            continue
++        if walk.args_aliased or walk.args_escape:
++            continue
++        own = max([4] + [a.o + a.size for a in walk.accesses if a.o + a.size > 0])
++        reads = any(a.o < 4 and a.o + a.size > 0 for a in walk.accesses)
++        info[name] = (own, reads, walk.call_sites, walk.bands)
++
++    reach = {n: v[0] for n, v in info.items()}
++
++    def tops(n):
++        """For each call n makes, the top of what the callee may touch (entry
++        esp + offset), or None: not known."""
++        out = []
++        for off, callee, escaped in info[n][2]:
++            if escaped or off is None or callee not in reach:
++                out.append(None)
++                continue
++            t = off + reach[callee]
++            if any(off < hi and lo < t for lo, hi in info[n][3]):
++                t = None  # the callee's reach runs into an aligned frame's gap
++            out.append(t)
++        return out
++
++    changed = True
++    while changed:
++        changed = False
++        for n in list(reach):
++            if n not in reach:
++                continue
++            ts = tops(n)
++            r = None if None in ts else max([info[n][0]] + ts)
++            if r is None or r > _REACH_CAP:
++                del reach[n]
++                changed = True
++            elif r != reach[n]:
++                reach[n] = r
++                changed = True
++    return {n for n in reach if not info[n][1] and all(t is not None and t <= 0 for t in tops(n))}
++
++
++# A direct call as the lifter writes it: the push of the return address,
++# then the call by name.
++_RET_PUSH = re.compile(r"\bPUSH32\(\s*(" + _G + r"esp)\s*,\s*0x[0-9A-Fa-f]+u?\s*\);"
++                       r"(\s*RECOMP_ABI_CALL\(\s*0x[0-9A-Fa-f]+u?\s*,\s*(\w+)\s*\);)")
++
++
++def elide_ret_pushes(text, unread):
++    """text with the return-address push of each direct call to a function
++    in unread (ret_unread) made a move of esp only: `esp -= 4;` instead of
++    `PUSH32(esp, 0x...u);`. Returns (text, how many)."""
++    n = [0]
++
++    def sub(m):
++        if m.group(3) not in unread:
++            return m.group(0)
++        n[0] += 1
++        return "%s -= 4; /* return address unread */%s" % (m.group(1), m.group(2))
++
++    return _RET_PUSH.sub(sub, text), n[0]
++
++
+ def _analyse(lines, summaries, kept, deltas, windows, carry, frames):
+     """The walk over the body to its fixpoint, then once more recording; again
+     without the indirect calls' hypothesis when it was taken and not borne out."""
+diff --git a/tools/recomp/test_ret_unread.py b/tools/recomp/test_ret_unread.py
+new file mode 100644
+index 0000000..683df80
+--- /dev/null
++++ b/tools/recomp/test_ret_unread.py
+@@ -0,0 +1,216 @@
++"""
++--ret-unread: a direct call to a function that neither reads nor writes its
++return address, nor does anything it calls, moves esp only
++(stack_locals.ret_unread, elide_ret_pushes).
++
++These checks lift small x86 functions (test_preserve's harness), look at
++which functions count and at the text, and compile and run each case with
++and without the pushes (test_stack_locals' harness: the registers and guest
++memory outside the dead frame below the entry esp), also through every pass
++finish_function runs.
++"""
++
++import os
++import shutil
++import struct
++import sys
++import tempfile
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import preserve  # noqa: E402
++from tools.recomp.stack_locals import ret_deltas, ret_unread, elide_ret_pushes  # noqa: E402
++from tools.recomp.test_preserve import _lift  # noqa: E402
++from tools.recomp.test_stack_locals import _compile_run  # noqa: E402
++
++
++def _h(s):
++    return bytes.fromhex(s.replace(" ", ""))
++
++
++def _call(i):
++    return ("call", i)
++
++
++RET, RET_4 = _h("C3"), _h("C20400")
++PUSH_EAX, PUSH_ECX, PUSH_ESI, POP_ESI, POP_EAX = _h("50"), _h("51"), _h("56"), _h("5E"), _h("58")
++ADD_ESP_4, ADD_ESP_8 = _h("83C404"), _h("83C408")
++SUB_ESP_8, ADD_ESP_8F = _h("83EC08"), _h("83C408")
++LD_EAX_ARG = _h("8B442404")        # mov eax, [esp+4]
++LD_EAX_RET = _h("8B0424")          # mov eax, [esp]: where it was called from
++LD_EDX_8 = _h("8B542408")          # mov edx, [esp+8]
++LEA_EAX_4 = _h("8D442404")         # lea eax, [esp+4]
++ADD_ECX_EAX = _h("03C8")
++MOV_EAX_7 = _h("B807000000")
++ST_P_EAX = _h("890424")            # mov [esp], eax
++ICALL_EAX = _h("FFD0")             # call eax
++
++READS_ARG = [LD_EAX_ARG, ADD_ECX_EAX, RET_4]       # mov eax,[esp+4]; add ecx,eax; ret 4
++READS_RET = [LD_EAX_RET, RET]                      # mov eax,[esp]; ret
++NO_ARGS = [MOV_EAX_7, RET]                         # mov eax, 7; ret
++READS_2ND = [LD_EDX_8, RET]                        # mov edx,[esp+8]: a second argument
++# push eax; call READS_ARG (it pops its argument); ret
++CALLS_READS_ARG = [PUSH_EAX, _call(1), RET]
++
++
++def _names_lines(funcs):
++    t, pend, names = _lift(funcs)
++    return t, pend, names, {names[i]: p.lines for i, p in pend.items()}
++
++
++def _unread(funcs):
++    _, _, names, lines = _names_lines(funcs)
++    s = preserve.analyse(lines)
++    kept = preserve.preserved_by_name(s)
++    deltas = ret_deltas(lines, exact=True)
++    return names, ret_unread(lines, s, kept, deltas, carry=True)
++
++
++def test_a_leaf_that_reads_its_arguments_counts():
++    names, u = _unread([READS_ARG, NO_ARGS])
++    assert u == set(names), u
++
++
++def test_a_leaf_that_reads_its_return_address_does_not():
++    names, u = _unread([READS_RET])
++    assert names[0] not in u
++
++
++def test_a_leaf_that_writes_its_return_address_does_not():
++    # mov [esp], eax; ret
++    names, u = _unread([[ST_P_EAX, RET]])
++    assert names[0] not in u
++
++
++def test_a_pop_of_the_return_address_does_not():
++    # pop eax; push eax; ret (the "where am I" idiom)
++    names, u = _unread([[POP_EAX, PUSH_EAX, RET]])
++    assert names[0] not in u
++
++
++def test_a_caller_counts_when_its_callees_stop_below_its_return_address():
++    # the callee reads its own return address: the callee keeps its push, the caller has none
++    names, u = _unread([[_call(1), RET], READS_RET])
++    assert names[0] in u and names[1] not in u, u
++    names, u = _unread([CALLS_READS_ARG, READS_ARG])
++    assert set(names) <= u, u
++
++
++def test_a_callee_reaching_past_its_arguments_reaches_the_callers_return_address():
++    # push eax; call READS_2ND (which reads [esp+8]: past the one argument, the caller's return address)
++    names, u = _unread([[PUSH_EAX, _call(1), ADD_ESP_4, RET], READS_2ND])
++    assert names[0] not in u and names[1] in u, u
++    # with a frame of 8 below: the callee's [esp+8] is in it
++    names, u = _unread([[SUB_ESP_8, PUSH_EAX, _call(1), ADD_ESP_4, ADD_ESP_8F, RET], READS_2ND])
++    assert names[0] in u, u
++
++
++def test_the_reach_is_transitive():
++    # f0: call f1 (no arguments); f1: push eax; call f2; add esp,4; ret. f2 reading [esp+8] reads
++    # f1's return address (f1 counts not, f0 does); f2 reading [esp+0xc] reads f1's [esp+4], which
++    # is f0's return address (neither counts)
++    f1 = [PUSH_EAX, _call(2), ADD_ESP_4, RET]
++    names, u = _unread([[_call(1), RET], f1, READS_2ND])
++    assert names[0] in u and names[1] not in u and names[2] in u, u
++    names, u = _unread([[_call(1), RET], f1, [_h("8B54240C"), RET]])
++    assert names[0] not in u and names[1] not in u and names[2] in u, u
++
++
++def test_an_indirect_call_has_no_known_reach():
++    # mov eax, 7... call eax; ret
++    names, u = _unread([[MOV_EAX_7, ICALL_EAX, RET]])
++    assert names[0] not in u
++
++
++def test_a_tail_jump_does_not_count():
++    jmp = b"\xE9" + struct.pack("<i", 0 - (len(LD_EAX_ARG) + 1 + 4 + 5))
++    names, u = _unread([READS_RET, [LD_EAX_ARG, jmp]])
++    assert names[1] not in u
++
++
++def test_an_argument_address_passed_on_does_not_count():
++    # lea eax,[esp+4]; push eax; call f1; add esp,4; ret
++    names, u = _unread([[LEA_EAX_4, PUSH_EAX, _call(1), ADD_ESP_4, RET], [LD_EAX_ARG, RET]])
++    assert names[0] not in u and names[1] in u, u
++
++
++def test_recursion_counts_when_its_reach_is_bounded():
++    # f0: push eax; call f0 ... the lifter's loops aside, a self call one argument deep
++    rec = [LD_EAX_ARG, PUSH_EAX, _call(0), RET_4]
++    names, u = _unread([rec])
++    assert names[0] in u, u
++
++
++def test_the_push_is_rewritten_only_for_a_callee_that_counts():
++    _, pend, names, lines = _names_lines([[_call(1), _call(2), RET], READS_RET, NO_ARGS])
++    text, n = elide_ret_pushes("\n".join(pend[0].lines), {names[2]})
++    assert n == 1
++    assert "RECOMP_ABI_CALL(0x%su, %s)" % (names[1][4:], names[1]) in text
++    assert "esp -= 4; /* return address unread */ RECOMP_ABI_CALL(0x%su, %s);" % (names[2][4:], names[2]) \
++        in text, text
++    assert text.count("PUSH32(esp, ") == 1
++
++
++# ------------------------------------------------------------ run both ways
++
++CASES = [
++    [CALLS_READS_ARG, READS_ARG],
++    [[_call(1), _call(2), RET], READS_RET, NO_ARGS],
++    [[SUB_ESP_8, PUSH_EAX, _call(1), ADD_ESP_4, PUSH_ESI, _call(2), ADD_ESP_4, ADD_ESP_8F, RET], READS_2ND,
++     READS_ARG],
++    [[PUSH_ESI, _h("8BF1"), PUSH_ECX, _call(1), _call(2), POP_ESI, RET], READS_ARG, NO_ARGS],
++]
++
++
++def _plain_and_elided(funcs):
++    names, u = _unread(funcs)
++    _, pend, names, _ = _names_lines(funcs)
++    protos = "".join("static void %s(void);\n" % n for n in names)
++    plain = "\n".join("\n".join(p.lines) for p in pend.values())
++    elided, n = elide_ret_pushes(plain, u)
++    return names, protos + plain, protos + elided, n
++
++
++@pytest.mark.parametrize("funcs", CASES)
++def test_the_calls_compute_what_the_pushes_computed(funcs):
++    if not (shutil.which("gcc") or shutil.which("clang")):
++        pytest.skip("C compiler unavailable")
++    names, plain, elided, n = _plain_and_elided(funcs)
++    assert n > 0
++    with tempfile.TemporaryDirectory() as tmp:
++        a = _compile_run(plain, names[0], tmp, "plain")
++        b = _compile_run(elided, names[0], tmp, "elided")
++    assert a == b, (a, b)
++
++
++def _finished(funcs, on):
++    t, pend, names, lines = _names_lines(funcs)
++    t.callee_regs = t.x87_balanced = True
++    t.stack_locals = t.stack_deltas = t.stack_reach = t.stack_icall = t.stack_align = t.stack_alloca = True
++    t.stack_saves = True
++    t.ret_unread = on
++    t.analyse_pending(lines)
++    protos = "".join("static void %s(void);\n" % n for n in names)
++    return t, names, protos + "\n".join(t.finish_function(pend[i].lines, pend[i].has_fpu)
++                                        for i in range(len(names)))
++
++
++@pytest.mark.parametrize("funcs", CASES)
++def test_every_pass_computes_the_same_with_and_without(funcs):
++    if not (shutil.which("gcc") or shutil.which("clang")):
++        pytest.skip("C compiler unavailable")
++    _, names, off = _finished(funcs, False)
++    t, _, on = _finished(funcs, True)
++    assert t.ret_unread_sites > 0 and "return address unread" in on
++    _, plain, _, _ = _plain_and_elided(funcs)
++    with tempfile.TemporaryDirectory() as tmp:
++        a = _compile_run(plain, names[0], tmp, "plain")
++        b = _compile_run(off, names[0], tmp, "off")
++        c = _compile_run(on, names[0], tmp, "on")
++    assert a == b == c, (a, b, c)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-q"]))
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 7e8c7cf..004a52c 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -31,7 +31,8 @@ from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
+                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
+                      detect_setjmp_helpers, _func_ident, _operand_width)
+ from .x87_locals import localise_x87
+-from .stack_locals import localise_stack, ret_deltas, arg_windows, alloca_probes, Frames
++from .stack_locals import localise_stack, ret_deltas, arg_windows, alloca_probes, Frames, ret_unread, \
++    elide_ret_pushes
+ from . import preserve
+ from . import touched
+ 
+@@ -605,6 +606,11 @@ class FunctionTranslator:
+         self.stack_alloca = False
+         # --stack-saves: the slots pushes and pops reach (saved registers) in locals too
+         self.stack_saves = False
++        # --ret-unread: a direct call to a function that never reads its
++        # return address (stack_locals.ret_unread) moves esp only
++        self.ret_unread = False
++        self.ret_unread_names = frozenset()
++        self.ret_unread_sites = 0
+         self.stack_frames = Frames()
+         self.arg_windows = {}
+         self.summaries = {}
+@@ -3710,6 +3716,33 @@ class FunctionTranslator:
+             return Pending(lines, has_fpu)
+         return self.finish_function(lines, has_fpu)
+ 
++    def analyse_pending(self, pending):
++        """What finish_function needs to know of the whole program: preserve.py's
++        summaries, and with the options that need them each callee's esp effect,
++        reach and registers. pending: {name: lines} of every Pending body."""
++        summaries = preserve.analyse(pending)
++        self.kept = preserve.preserved_by_name(summaries)
++        self.summaries = summaries
++        if self.stack_locals:
++            self.ret_deltas = ret_deltas(pending, exact=self.stack_deltas)
++            self.stack_frames = Frames(self.stack_icall, self.stack_align,
++                                       alloca_probes(pending) if self.stack_alloca else (), self.stack_saves)
++            if self.stack_reach:
++                self.arg_windows = arg_windows(pending, summaries, self.kept, self.ret_deltas,
++                                               carry=self.stack_deltas, frames=self.stack_frames)
++            if self.ret_unread:
++                self.ret_unread_names = frozenset(ret_unread(pending, summaries, self.kept, self.ret_deltas,
++                                                             carry=self.stack_deltas, frames=self.stack_frames))
++        if self.callee_regs:
++            self.touched = touched.analyse(pending)
++            if self.x87_balanced:
++                self.touched = touched.balanced(pending, self.touched)
++        counts = {}
++        for s in summaries.values():
++            key = "+".join(sorted(s.preserved)) or ("none: " + s.why if s.why else "none")
++            counts[key] = counts.get(key, 0) + 1
++        self.preserve_stats = dict(sorted(counts.items()))
++
+     def finish_function(self, lines, has_fpu):
+         """The passes over a translated body's C text: stack_locals, x87_locals
+         (with the callees preserve.py proved, self.kept), then mem_disp."""
+@@ -3748,11 +3781,14 @@ class FunctionTranslator:
+             text, n = const_load_rewrite("\n".join(lines), self.xbe_data)
+             self.rodata_const_count += n
+             lines = text.split("\n")
++        text = "\n".join(lines)
++        if self.ret_unread_names:
++            text, n = elide_ret_pushes(text, self.ret_unread_names)
++            self.ret_unread_sites += n
+         if self.mem_disp or self.stack_disp:
+-            text, n = mem_disp_rewrite("\n".join(lines), stack=self.stack_disp)
++            text, n = mem_disp_rewrite(text, stack=self.stack_disp)
+             self.mem_disp_count += n
+-            return text
+-        return "\n".join(lines)
++        return text
+ 
+     def _find_used_registers(self, instructions):
+         """Find which 32-bit registers are referenced by any instruction."""
+@@ -4076,25 +4112,7 @@ class BatchTranslator:
+         pending = {name: code.lines for _, name, code in translations if isinstance(code, Pending)}
+         if not pending:
+             return translations
+-        summaries = preserve.analyse(pending)
+-        t.kept = preserve.preserved_by_name(summaries)
+-        t.summaries = summaries
+-        if t.stack_locals:
+-            t.ret_deltas = ret_deltas(pending, exact=t.stack_deltas)
+-            t.stack_frames = Frames(t.stack_icall, t.stack_align,
+-                                    alloca_probes(pending) if t.stack_alloca else (), t.stack_saves)
+-            if t.stack_reach:
+-                t.arg_windows = arg_windows(pending, summaries, t.kept, t.ret_deltas, carry=t.stack_deltas,
+-                                            frames=t.stack_frames)
+-        if t.callee_regs:
+-            t.touched = touched.analyse(pending)
+-            if t.x87_balanced:
+-                t.touched = touched.balanced(pending, t.touched)
+-        counts = {}
+-        for s in summaries.values():
+-            key = "+".join(sorted(s.preserved)) or ("none: " + s.why if s.why else "none")
+-            counts[key] = counts.get(key, 0) + 1
+-        t.preserve_stats = dict(sorted(counts.items()))
++        t.analyse_pending(pending)
+         return [(addr, name, t.finish_function(code.lines, code.has_fpu)
+                  if isinstance(code, Pending) else code)
+                 for addr, name, code in translations]
+@@ -4208,6 +4226,9 @@ class BatchTranslator:
+                                                 key=lambda kv: -kv[1]))
+             stats["stack_locals_slots"] = self.translator.stack_slots
+             stats["stack_locals_accesses"] = self.translator.stack_accesses
++        if getattr(self.translator, "ret_unread", False):
++            stats["ret_unread"] = {"functions": len(self.translator.ret_unread_names),
++                                   "call_sites": self.translator.ret_unread_sites}
+         if getattr(self.translator, "x87_balanced", False):
+             stats["x87_balanced"] = sum(1 for t in self.translator.touched.values()
+                                         if touched.X87_BALANCED in t)

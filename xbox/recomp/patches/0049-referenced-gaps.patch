@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 5 Nov 2026 02:29:47 -0500
+Subject: [PATCH] disasm: --referenced-gaps keeps a start past padding only
+ when it is named
+
+v0.16.0's gap pass sweeps past nop padding as well as int3 (Panzer Dragoon
+Orta's vtable-only COM forwarders). On a title whose compiler pads with nop
+that also finds every function the linker kept and nothing uses: no call
+reaches it (a direct call makes a call target), and no vtable, table or
+immediate holds its address. Halo (retail) gains 2,328 gap starts past
+padding; 43 of them have their address in the image, the rest are 116 KB of
+x86 no run reaches, which lift to about 590 KB of a Wii DOL.
+
+With --referenced-gaps a start past padding is kept only when a dword of the
+image, at any byte offset, holds its address (a data word, or an
+instruction's immediate or displacement). Off by default, so upstream's
+discovery is unchanged; the cache key takes it. The starts found straight
+after a ret (no padding) are not affected.
+
+Tests: test_referenced_gaps.py.
+---
+ tools/disasm/__main__.py             |  9 ++++++
+ tools/disasm/cache.py                | 15 ++++++---
+ tools/disasm/disasm.py               | 15 ++++++---
+ tools/disasm/functions.py            | 35 +++++++++++++++++++-
+ tools/disasm/test_referenced_gaps.py | 48 ++++++++++++++++++++++++++++
+ 5 files changed, 111 insertions(+), 11 deletions(-)
+ create mode 100644 tools/disasm/test_referenced_gaps.py
+
+diff --git a/tools/disasm/__main__.py b/tools/disasm/__main__.py
+index 62e27c4..bf549bb 100644
+--- a/tools/disasm/__main__.py
++++ b/tools/disasm/__main__.py
+@@ -94,6 +94,14 @@ def main():
+              "register constants equal to .text addresses (NFSU1). Off by "
+              "default.",
+     )
++    parser.add_argument(
++        "--referenced-gaps",
++        action="store_true",
++        help="A function start found in a gap past alignment padding is kept "
++             "only when the image names its address (a vtable or table word, "
++             "an immediate): an unreferenced one is dead code no call reaches. "
++             "Off by default.",
++    )
+     parser.add_argument(
+         "-j", "--jobs",
+         type=int,
+@@ -133,6 +141,7 @@ def main():
+             seed_functions=seed_funcs,
+             observed_seeds=observed,
+             skip_library_immediates=args.skip_library_immediates,
++            referenced_gaps=args.referenced_gaps,
+             jobs=args.jobs if args.jobs is not None else default_jobs(),
+         )
+         success = disassembler.run()
+diff --git a/tools/disasm/cache.py b/tools/disasm/cache.py
+index 10198e2..ae8cccc 100644
+--- a/tools/disasm/cache.py
++++ b/tools/disasm/cache.py
+@@ -60,7 +60,7 @@ class AnalysisCache:
+ 
+     @staticmethod
+     def _opts_key(text_only, extra_sections=None, seed_functions=None,
+-                  skip_library_immediates=False):
++                  skip_library_immediates=False, referenced_gaps=False):
+         """Fingerprint every input that changes the result.
+ 
+         Not just the files: --seed-functions and --extra-sections change what
+@@ -75,6 +75,8 @@ class AnalysisCache:
+         h.update(repr(sorted(seed_functions or [])).encode())
+         if skip_library_immediates:     # adds nothing to the key when off
+             h.update(b"skip_library_immediates")
++        if referenced_gaps:             # the same
++            h.update(b"referenced_gaps")
+         # The disassembler's own source is an input. Without this a change to a
+         # detection pass hands back the previous run's functions.json and reads
+         # as "the change did nothing" -- the same silent wrong answer the option
+@@ -86,7 +88,8 @@ class AnalysisCache:
+ 
+     def is_valid(self, xbe_path: str, analysis_json_path: str,
+                  text_only: bool = False, extra_sections=None,
+-                 seed_functions=None, skip_library_immediates=False) -> bool:
++                 seed_functions=None, skip_library_immediates=False,
++                 referenced_gaps=False) -> bool:
+         """
+         Check if cached results are still valid.
+ 
+@@ -110,7 +113,8 @@ class AnalysisCache:
+         # Check every option that affects the output, not just text_only
+         if cache.get("opts_key") != self._opts_key(text_only, extra_sections,
+                                                    seed_functions,
+-                                                   skip_library_immediates):
++                                                   skip_library_immediates,
++                                                   referenced_gaps):
+             return False
+ 
+         # Verify output files exist
+@@ -127,7 +131,7 @@ class AnalysisCache:
+     def save(self, xbe_path: str, analysis_json_path: str,
+              text_only: bool, elapsed_seconds: float,
+              extra_sections=None, seed_functions=None,
+-             skip_library_immediates=False) -> None:
++             skip_library_immediates=False, referenced_gaps=False) -> None:
+         """
+         Save cache metadata after a successful analysis run.
+         """
+@@ -140,7 +144,8 @@ class AnalysisCache:
+             "text_only": text_only,
+             "opts_key": self._opts_key(text_only, extra_sections,
+                                        seed_functions,
+-                                       skip_library_immediates),
++                                       skip_library_immediates,
++                                       referenced_gaps),
+             "timestamp": time.time(),
+             "elapsed_seconds": elapsed_seconds,
+         }
+diff --git a/tools/disasm/disasm.py b/tools/disasm/disasm.py
+index 1de685d..b9164aa 100644
+--- a/tools/disasm/disasm.py
++++ b/tools/disasm/disasm.py
+@@ -41,7 +41,8 @@ class Disassembler:
+                  seed_functions: Optional[list] = None,
+                  observed_seeds: Optional[set] = None,
+                  skip_library_immediates: bool = False,
+-                 jobs: int = 1):
++                 jobs: int = 1,
++                 referenced_gaps: bool = False):
+         self.xbe_path = xbe_path
+         self.jobs = jobs
+         self.analysis_json = analysis_json
+@@ -53,6 +54,7 @@ class Disassembler:
+         self.extra_sections = extra_sections or []
+         self.seed_functions = seed_functions or []
+         self.skip_library_immediates = skip_library_immediates
++        self.referenced_gaps = referenced_gaps
+         # Seeds a run actually reached (see _load_seed_functions). They are
+         # not guesses, so the mid-instruction guard below does not apply.
+         self.observed_seeds = observed_seeds or set()
+@@ -92,7 +94,8 @@ class Disassembler:
+                                              self.text_only,
+                                              self.extra_sections,
+                                              self.seed_functions,
+-                                             self.skip_library_immediates):
++                                             self.skip_library_immediates,
++                                             self.referenced_gaps):
+                 last_time = cache.get_last_run_time()
+                 print(f"Cache hit - results unchanged (last run: "
+                       f"{last_time:.1f}s)")
+@@ -180,7 +183,8 @@ class Disassembler:
+             print("\nPhase 5: Detecting functions...")
+         self.func_detector = FunctionDetector(
+             self.engine, self.image, self.xrefs, self.labels,
+-            skip_library_immediates=self.skip_library_immediates)
++            skip_library_immediates=self.skip_library_immediates,
++            referenced_gaps=self.referenced_gaps)
+ 
+         # Measure bodies before accepting a seed inside a sweep instruction.
+         if self.seed_functions:
+@@ -210,7 +214,8 @@ class Disassembler:
+             self.xrefs = build_xrefs(self.engine, self.image)
+             self.func_detector = FunctionDetector(
+                 self.engine, self.image, self.xrefs, self.labels,
+-                skip_library_immediates=self.skip_library_immediates)
++                skip_library_immediates=self.skip_library_immediates,
++                referenced_gaps=self.referenced_gaps)
+             for addr in accepted:
+                 self.func_detector._add_candidate(addr, 0.95, "seed_vtable_thunk")
+             if realigned:
+@@ -269,7 +274,7 @@ class Disassembler:
+             if json_path:
+                 cache.save(self.xbe_path, json_path, self.text_only, elapsed,
+                            self.extra_sections, self.seed_functions,
+-                           self.skip_library_immediates)
++                           self.skip_library_immediates, self.referenced_gaps)
+ 
+             if self.verbose:
+                 print(f"\n  Output written to {self.output_dir}/")
+diff --git a/tools/disasm/functions.py b/tools/disasm/functions.py
+index c13d3c2..854e9be 100644
+--- a/tools/disasm/functions.py
++++ b/tools/disasm/functions.py
+@@ -69,10 +69,14 @@ class FunctionDetector:
+ 
+     def __init__(self, engine: DisasmEngine, image: BinaryImage,
+                  xrefs: XRefTracker, labels: LabelManager,
+-                 skip_library_immediates: bool = False):
++                 skip_library_immediates: bool = False,
++                 referenced_gaps: bool = False):
+         self.engine = engine
+         # Off by default. See _pass_imm_ref_targets.
+         self.skip_library_immediates = skip_library_immediates
++        # Off by default. See _gap_prologue_sweep.
++        self.referenced_gaps = referenced_gaps
++        self._named = None
+         self.image = image
+         self.xrefs = xrefs
+         self.labels = labels
+@@ -509,11 +513,40 @@ class FunctionDetector:
+                     or self.engine.probes_as_constant_stub(nxt)
+                     or (past_padding and self._closed_body_in_gap(nxt, starts))):
+                 continue
++            # --referenced-gaps: a start past padding that nothing names is
++            # dead code. No call reaches it (a direct call would have made it
++            # a call target), and a vtable, a table or an immediate that held
++            # it would hold its address. Halo (retail) has 2,328 such starts,
++            # 43 of them named: the rest is 116 KB of x86 that no run reaches,
++            # 590 KB of the Wii's DOL lifted.
++            if (past_padding and getattr(self, "referenced_gaps", False)
++                    and nxt not in self._named_addresses()):
++                continue
+             self._add_candidate(nxt, config.CONFIDENCE_CC_BOUNDARY,
+                                 "gap_prologue")
+             added = True
+         return added
+ 
++    def _named_addresses(self) -> set:
++        """Every code address a dword of the image holds, at any byte offset:
++        a data word (a vtable slot, a table entry) or an instruction's
++        immediate or displacement."""
++        if getattr(self, "_named", None) is None:
++            import struct
++            code = [(s.virtual_addr, s.virtual_addr + s.virtual_size)
++                    for s in self.image.sections if s.executable]
++            named = set()
++            for section in self.image.sections:
++                data = self.image.get_section_data(section)
++                for offset in range(4):
++                    usable = (len(data) - offset) // 4 * 4
++                    for (value,) in struct.iter_unpack(
++                            "<I", data[offset:offset + usable]):
++                        if any(lo <= value < hi for lo, hi in code):
++                            named.add(value)
++            self._named = named
++        return self._named
++
+     def _closed_body_in_gap(self, addr: int, starts) -> bool:
+         """ret, padding, then a closed CFG: the evidence _pass_cc_boundaries
+         takes after int3. A forwarder ending `jmp [ecx+0x18]` has no prologue."""
+diff --git a/tools/disasm/test_referenced_gaps.py b/tools/disasm/test_referenced_gaps.py
+new file mode 100644
+index 0000000..02ba3f8
+--- /dev/null
++++ b/tools/disasm/test_referenced_gaps.py
+@@ -0,0 +1,48 @@
++"""--referenced-gaps: a start past nop padding is kept only when the image names it.
++
++Two functions after a ret and nop padding, reached by no call. One's address
++sits in a data word (a vtable slot); the other's appears nowhere. Without the
++option both are gap functions; with it the unnamed one, dead code, is not.
++"""
++import struct
++
++from tools.disasm.engine import DisasmEngine
++from tools.disasm.functions import FunctionDetector
++from tools.disasm.labels import LabelManager
++from tools.disasm.loader import BinaryImage, SectionInfo
++
++BASE = 0x10000
++DATA = 0x20000
++
++
++def _detect(referenced_gaps):
++    code = bytearray(b"\x90" * 0x60)
++    code[0x00:0x01] = b"\xc3"                                 # previous function
++    code[0x10:0x16] = bytes.fromhex("b801000000c3")           # named: mov eax, 1; ret
++    code[0x20:0x26] = bytes.fromhex("b802000000c3")           # unnamed: mov eax, 2; ret
++    code[0x50:0x51] = b"\xc3"                                 # next function
++    data = struct.pack("<II", BASE + 0x10, 0)
++    text = SectionInfo(".text", BASE, len(code), 0, len(code), False, True, "")
++    rdata = SectionInfo(".rdata", DATA, len(data), len(code), len(data), False, False, "")
++    image = BinaryImage("synthetic", bytes(code) + data, 0, 0x30000, BASE, 0, [text, rdata])
++    engine = DisasmEngine(image)
++    for insn in engine._cs.disasm(bytes(code), BASE):
++        engine.instructions[insn.address] = engine._classify_instruction(insn)
++    detector = FunctionDetector(engine, image, None, LabelManager(),
++                                referenced_gaps=referenced_gaps)
++    for addr in (BASE, BASE + 0x50):
++        detector._add_candidate(addr, 1.0, "seed")
++    detector.detect_all([text])
++    return detector
++
++
++def test_by_default_both_gap_functions_are_found():
++    detector = _detect(False)
++    assert BASE + 0x10 in detector.functions
++    assert BASE + 0x20 in detector.functions
++
++
++def test_referenced_gaps_drops_the_unnamed_one():
++    detector = _detect(True)
++    assert BASE + 0x10 in detector.functions
++    assert BASE + 0x20 not in detector.functions

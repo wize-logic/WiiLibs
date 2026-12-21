@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Fri, 23 Oct 2026 18:45:23 -0400
+Subject: [PATCH] recomp: --stack-saves keeps the slots pushes and pops reach
+ in locals
+
+stack_locals left every slot a push or a pop reaches in guest memory. The
+registers a function saves at its entry (push ebx; push esi ...) and gives
+back at each return (pop esi; pop ebx) then cost a store and a load each,
+byte-reversed on a big-endian host, on every call of the function, while
+nothing else reads those slots: the callees it calls reach only their
+return address and arguments (arg_windows), and nothing reads a frame after
+its return.
+
+With --stack-saves (off by default) such a slot is a slot like any other:
+kept in a local when every access to it is a push, a pop or a same-width
+access the walk places, written back before a call that may reach it and
+never at a return (it lies below the entry esp). The push becomes the
+assignment of its value (taken before esp moves, as PUSH32 does) and the
+move of esp, the pop the assignment from the local and the move. Not taken:
+a push or pop in a statement that calls or returns (a call's return
+address), a pop of the caller's frame (above the entry esp, as an epilogue
+helper does), a slot that is only ever pushed (an argument: its local would
+only be written back at the call), a push before the body's first label,
+and a slot a call inside a loop may reach (a callee whose reach is not
+known): the paths into the loop bring the local in written, so it would be
+written back on every pass where the push wrote it once. A call outside
+loops writes it back once on its path, as the push did.
+
+The guest stack then no longer holds the saved values. Code that reads them
+there (a stack walk printing return addresses finds none of them anyway)
+sees what was left in the slot before.
+
+test_stack_saves.py lifts a function saving two registers around a call, one
+with two returns, one with `push ecx` for a local, a pushed argument, and a
+save a callee of unknown reach may reach in a loop and outside one, looks
+at the text and compiles and runs them both ways, also after x87_locals.
+---
+ tools/recomp/__main__.py         |   5 +
+ tools/recomp/stack_locals.py     |  91 ++++++++++++++--
+ tools/recomp/test_stack_saves.py | 173 +++++++++++++++++++++++++++++++
+ tools/recomp/translator.py       |   4 +-
+ 4 files changed, 266 insertions(+), 7 deletions(-)
+ create mode 100644 tools/recomp/test_stack_saves.py
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+index 3782f54..cad1535 100644
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -352,6 +352,10 @@ def main():
+     parser.add_argument("--stack-alloca", action="store_true",
+                         help="With --stack-locals: a call to the alloca probe with a constant eax "
+                              "moves esp by -eax (stack_locals.alloca_probes)")
++    parser.add_argument("--stack-saves", action="store_true",
++                        help="With --stack-locals: a slot pushes and pops reach (a saved register) "
++                             "may be kept in a local too; the push and the pop move esp only "
++                             "(stack_locals.Frames)")
+     parser.add_argument("--seh-prolog", metavar="ADDR",
+                         help="Address of __SEH_prolog (hex). Auto-detected if omitted")
+     parser.add_argument("--seh-epilog", metavar="ADDR",
+@@ -445,6 +449,7 @@ def main():
+     translator.translator.stack_icall = args.stack_icall
+     translator.translator.stack_align = args.stack_align
+     translator.translator.stack_alloca = args.stack_alloca
++    translator.translator.stack_saves = args.stack_saves
+     translator.translator.mem_disp = args.mem_disp
+     translator.translator.stack_disp = args.stack_disp
+ 
+diff --git a/tools/recomp/stack_locals.py b/tools/recomp/stack_locals.py
+index 08be579..0b52f01 100644
+--- a/tools/recomp/stack_locals.py
++++ b/tools/recomp/stack_locals.py
+@@ -152,11 +152,12 @@ class Frames:
+     land between the two; probes (--stack-alloca): the alloca probes
+     (alloca_probes) a call to which with a constant eax moves esp by -eax."""
+ 
+-    def __init__(self, icall=False, align=False, probes=()):
++    def __init__(self, icall=False, align=False, probes=(), saves=False):
+         self.icall, self.align, self.probes = icall, align, frozenset(probes)
++        self.saves = saves
+ 
+     def without_icall(self):
+-        return Frames(False, self.align, self.probes)
++        return Frames(False, self.align, self.probes, self.saves)
+ 
+ 
+ _Frames = Frames
+@@ -382,6 +383,7 @@ class _Walk:
+         self.prologue = False
+         self.accesses = []
+         self.decisions = {}
++        self.stack_ops = {}       # node -> the slot of each push and pop on esp in it, in order
+         self.args_aliased = False
+         self.node = None
+         self.node_sync = False
+@@ -567,7 +569,8 @@ class _Walk:
+             v = self.value(m.group(1), st)
+             st.off -= 4
+             if self.record:
+-                self.accesses.append(_Access(st.off, 4, "p", True, self.node, True))
++                self.accesses.append(_Access(st.off, 4, "p", True, self.node, self.node_sync))
++                self.stack_ops.setdefault(self.node, []).append(st.off)
+             st.set_slot(st.off, v)
+             return st
+         m = re.fullmatch(r"POP32\(\s*esp\s*,\s*(\w+)\s*\)", t)
+@@ -577,7 +580,8 @@ class _Walk:
+             if st.off is None:
+                 raise _Decline("a pop where esp is not known")
+             if self.record:
+-                self.accesses.append(_Access(st.off, 4, "p", False, self.node, True))
++                self.accesses.append(_Access(st.off, 4, "p", False, self.node, self.node_sync or m.group(1) == "esp"))
++                self.stack_ops.setdefault(self.node, []).append(st.off)
+             v = st.slots.get(st.off)
+             st.off += 4
+             r = m.group(1)
+@@ -1027,15 +1031,29 @@ def _localise(lines, summaries, kept, deltas, min_accesses, windows, carry, fram
+             continue  # the return address
+         if walk.args_aliased and o + size > 0:
+             continue  # the arguments, in the frame inherited through ebp
+-        if any(a.bad or a.kind in "px" for a in accs):
++        if any(a.bad or a.kind == "x" or (a.kind == "p" and not frames.saves) for a in accs):
+             continue
++        if any(a.kind == "p" for a in accs) and (o + size > 0 or any(a.node < first_label for a in accs)):
++            continue  # a pop of the caller's frame (an epilogue helper's), or a push before the locals exist
++        if any(a.kind == "p" for a in accs) and all(a.write for a in accs):
++            continue  # only pushed (an argument): the local would only be written back at the call
+         if any((a.o, a.size) != (o, size) for a in walk.accesses if a.o < o + size and o < a.o + a.size):
+             continue
+         if walk.bands and o + size > walk.bands[0][0]:
+             continue  # named from the entry: after the and, no esp + K reaches it
+-        ctype, pun = _local_type({a.kind for a in accs}, size)
++        ctype, pun = _local_type({"u" if a.kind == "p" else a.kind for a in accs}, size)
+         if ctype is not None:
+             chosen[o] = (size, ctype, pun)
++    # a slot a push or a pop reaches is not kept where a call in a loop may reach it: the local
++    # would be written back on every pass (the paths into the loop bring it in written), where
++    # the push wrote it once; a call outside loops writes it back once on its path, as the push did
++    pushed = {a.o for a in walk.accesses if a.kind == "p"}
++    for x, tops in walk.call_tops.items():
++        if re.search(r"\breturn\b", nodes[x].code) or not _in_loop(nodes, labels, x):
++            continue
++        top = None if None in tops else max(tops)
++        for o in [o for o in chosen if o in pushed and (top is None or o < top)]:
++            del chosen[o]
+     if not chosen:
+         raise _Decline("no slot to keep")
+ 
+@@ -1138,6 +1156,15 @@ def _localise(lines, summaries, kept, deltas, min_accesses, windows, carry, fram
+             out[li] = restore(new)
+         if next(it, "end") != "end":
+             raise _Decline("the accesses did not line up")
++    for x, offs in walk.stack_ops.items():
++        if not any(o in chosen for o in offs):
++            continue
++        it = iter(offs)
++        for li in range(nodes[x].first, nodes[x].last + 1):
++            code, restore = _protect(out[li])
++            out[li] = restore(_rewrite_stack_ops(code, it, chosen))
++        if next(it, "end") != "end":
++            raise _Decline("the pushes did not line up")
+     result = []
+     for i, line in enumerate(out):
+         result.extend(before.get(i, ()))
+@@ -1187,3 +1214,55 @@ def _rewrite(code, it, chosen):
+         else:
+             out.append(code[m.start():m.end()] + ",".join(new_args) + ")")
+         i = end
++
++
++def _in_loop(nodes, labels, x):
++    """Whether node x can be reached again from itself (through the gotos and fall-throughs)."""
++    seen, work = set(), [x]
++    while work:
++        y = work.pop()
++        n = nodes[y]
++        succ = [labels[g] for g in n.gotos if g in labels]
++        if not n.terminal and y + 1 < len(nodes):
++            succ.append(y + 1)
++        for z in succ:
++            if z == x:
++                return True
++            if z not in seen:
++                seen.add(z)
++                work.append(z)
++    return False
++
++
++_PUSH_POP = re.compile(r"\b(PUSH32|POP32)\s*\(\s*" + _G + r"esp\s*,")
++
++
++def _rewrite_stack_ops(code, it, chosen):
++    """code with each push and pop on esp whose slot (the next from it, in
++    textual order) is a chosen one written as an assignment to or from its
++    local and the move of esp (--stack-saves). The value is taken before esp
++    moves, as PUSH32 does."""
++    out, i = [], 0
++    while True:
++        m = _PUSH_POP.search(code, i)
++        if not m:
++            out.append(code[i:])
++            return "".join(out)
++        try:
++            o = next(it)
++        except StopIteration:
++            raise _Decline("the pushes did not line up")
++        open_paren = code.index("(", m.start())
++        args, end = _args(code, open_paren)
++        out.append(code[i:m.start()])
++        if o in chosen:
++            if len(args) != 2:
++                raise _Decline("a push of another form")
++            v = code[args[1][0]:args[1][1]].strip()
++            if m.group(1) == "PUSH32":
++                out.append("%s = (uint32_t)(%s); esp -= 4" % (_name(o), v))
++            else:
++                out.append("%s = %s; esp += 4" % (v, _name(o)))
++        else:
++            out.append(code[m.start():end])
++        i = end
+diff --git a/tools/recomp/test_stack_saves.py b/tools/recomp/test_stack_saves.py
+new file mode 100644
+index 0000000..bb2714e
+--- /dev/null
++++ b/tools/recomp/test_stack_saves.py
+@@ -0,0 +1,173 @@
++"""
++--stack-saves for --stack-locals (stack_locals.Frames.saves).
++
++Without it a slot that a push or a pop reaches stays in guest memory: the
++registers a function saves at its entry and gives back at each return cost
++a store and a load each, and a byte-reversed one on a big-endian host. With
++it such a slot is kept in a local like any other (written back before a call
++that may reach it, never at a return), and the push and the pop move esp
++only. These checks lift small x86 functions (test_preserve's harness), look
++at the text, and compile and run each case both ways (test_stack_locals'
++harness), also after x87_locals has put the registers into locals.
++"""
++
++import os
++import re
++import shutil
++import sys
++import tempfile
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import preserve, touched  # noqa: E402
++from tools.recomp.stack_locals import localise_stack, ret_deltas, arg_windows, Frames  # noqa: E402
++from tools.recomp.x87_locals import localise_x87  # noqa: E402
++from tools.recomp.translator import FP_STACK_MACROS, FP_STACK_UNDEFS  # noqa: E402
++from tools.recomp.test_preserve import _lift  # noqa: E402
++from tools.recomp.test_stack_locals import _compile_run  # noqa: E402
++
++
++def _h(s):
++    return bytes.fromhex(s.replace(" ", ""))
++
++
++def _call(i):
++    return ("call", i)
++
++
++RET, RET_4 = _h("C3"), _h("C20400")
++PUSH_EBX, PUSH_ESI, POP_ESI, POP_EBX = _h("53"), _h("56"), _h("5E"), _h("5B")
++PUSH_EAX, PUSH_ECX, PUSH_EDX, POP_ECX = _h("50"), _h("51"), _h("52"), _h("59")
++MOV_EBX_ECX, LD_ESI_C = _h("8BD9"), _h("8B74240C")     # mov ebx,ecx; mov esi,[esp+0xc] (the argument)
++ADD_EBX_ESI, MOV_EAX_EBX = _h("03DE"), _h("8BC3")
++ST_P_EAX, LD_EDX_P = _h("890424"), _h("8B1424")         # mov [esp],eax; mov edx,[esp]
++ADD_ECX_1 = _h("83C101")
++TEST_EAX = _h("85C0")
++INC_EBX = _h("43")
++
++# push ebx; push esi; mov ebx,ecx; mov esi,[esp+0xc]; call leaf; add ebx,esi; mov eax,ebx; pop esi; pop ebx; ret 4
++SAVER = [PUSH_EBX, PUSH_ESI, MOV_EBX_ECX, LD_ESI_C, _call(1), ADD_EBX_ESI, MOV_EAX_EBX, POP_ESI, POP_EBX, RET_4]
++# a leaf that changes ebx and esi without saving them (as a caller sees it only through its own saves)
++LEAF = [_h("BB77000000"), _h("BE88000000"), _h("8BC6"), RET]   # mov ebx,0x77; mov esi,0x88; mov eax,esi
++# two returns: push ebx; mov ebx,ecx; test eax,eax; je +7 (the second return); inc ebx; mov eax,ebx;
++# pop ebx; ret 4; mov eax,ebx; pop ebx; ret 4
++TWO_EXITS = [PUSH_EBX, MOV_EBX_ECX, TEST_EAX, _h("7407"), INC_EBX, MOV_EAX_EBX, POP_EBX, RET_4,
++             MOV_EAX_EBX, POP_EBX, RET_4]
++# push ecx as a local: push ecx; mov [esp],eax; mov edx,[esp]; add ecx,1; pop ecx; ret 4
++LOCAL = [PUSH_ECX, ST_P_EAX, LD_EDX_P, ADD_ECX_1, POP_ECX, RET_4]
++# the same slot pushed twice as an argument a callee reads: push eax; call f; push edx; call f; ret 4
++READS_ARG = [_h("8B442404"), _h("03C8"), RET_4]          # mov eax,[esp+4]; add ecx,eax; ret 4
++ARGS = [PUSH_EAX, _call(1), PUSH_EDX, _call(1), RET_4]
++
++
++def _run_pass(funcs, saves):
++    t, pend, names = _lift(funcs)
++    lines = {names[i]: p.lines for i, p in pend.items()}
++    s = preserve.analyse(lines)
++    kept = preserve.preserved_by_name(s)
++    deltas = ret_deltas(lines, exact=True)
++    frames = Frames(saves=saves)
++    windows = arg_windows(lines, s, kept, deltas, carry=True, frames=frames)
++    out = {n: localise_stack(pend[i].lines, s, kept, deltas, windows=windows, carry=True, frames=frames)
++           for i, n in enumerate(names)}
++    return pend, names, out, kept, lines
++
++
++def _body(lines):
++    return "\n".join(lines)
++
++
++def test_saved_registers_stay_in_memory_without_the_option():
++    _, names, out, _, _ = _run_pass([SAVER, LEAF], False)
++    assert "PUSH32(esp, ebx)" in _body(out[names[0]][0])
++
++
++def test_saved_registers_go_into_locals_with_the_option():
++    _, names, out, _, _ = _run_pass([SAVER, LEAF], True)
++    lines, why, n_slots, _ = out[names[0]]
++    assert why is None and n_slots == 2, why
++    text = _body(lines)
++    assert "PUSH32(esp, ebx)" not in text and "POP32(esp, ebx)" not in text, text
++    assert re.search(r"_sl_m4 = \(uint32_t\)\(ebx\); esp -= 4;", text), text
++    assert re.search(r"ebx = _sl_m4; esp \+= 4;", text), text
++    # the leaf reaches only its return address: the saves are not written back around the call
++    assert "to memory */" not in text, text
++
++
++def test_a_push_in_a_call_statement_stays_a_push():
++    # the return address a call pushes is never a local
++    _, names, out, _, _ = _run_pass([SAVER, LEAF], True)
++    assert re.search(r"PUSH32\(esp, 0x[0-9A-F]+u\); RECOMP_ABI_CALL", _body(out[names[0]][0]))
++
++
++# a callee whose reach is not known (it leaves by a tail jump: jmp to the next function, KEEPER)
++TAILER = [_h("E900000000")]
++KEEPER = [_h("B805000000"), RET]   # mov eax,5; ret: ebx as it was
++# push ebx; mov ebx,3; L: call TAILER; dec ebx; jne L; pop ebx; ret -- and the same without the loop
++LOOPER = [PUSH_EBX, _h("BB03000000"), _call(1), _h("4B"), _h("75F8"), POP_EBX, RET]
++ONCE = [PUSH_EBX, _h("BB03000000"), _call(1), _h("4B"), POP_EBX, RET]
++
++
++def test_a_save_a_call_in_a_loop_may_reach_stays_in_memory():
++    _, names, out, _, _ = _run_pass([LOOPER, TAILER, KEEPER], True)
++    text = _body(out[names[0]][0])
++    assert "PUSH32(esp, ebx)" in text and "POP32(esp, ebx)" in text, text
++
++
++def test_a_save_a_call_outside_loops_may_reach_is_written_back_there():
++    _, names, out, _, _ = _run_pass([ONCE, TAILER, KEEPER], True)
++    lines, why, _, _ = out[names[0]]
++    assert why is None, why
++    text = _body(lines)
++    assert "PUSH32(esp, ebx)" not in text and "/* the slots written since, to memory */" in text, text
++
++
++def test_a_slot_only_pushed_stays_a_push():
++    # an argument pushed twice and read only by the callee: a local would only be written back
++    _, names, out, _, _ = _run_pass([ARGS, READS_ARG], True)
++    assert out[names[0]][1] == "no slot to keep", out[names[0]][1]
++
++
++CASES = [[SAVER, LEAF], [TWO_EXITS], [LOCAL], [ONCE, TAILER, KEEPER], [LOOPER, TAILER, KEEPER]]
++
++
++@pytest.mark.parametrize("funcs", CASES)
++def test_the_saves_compute_what_the_memory_model_computes(funcs):
++    if not (shutil.which("gcc") or shutil.which("clang")):
++        pytest.skip("C compiler unavailable")
++    pend, names, out, _, _ = _run_pass(funcs, True)
++    protos = "".join("static void %s(void);\n" % n for n in names)
++    plain = protos + "\n".join(_body(p.lines) for p in pend.values())
++    done = protos + "\n".join(_body(out[n][0]) for n in names)
++    with tempfile.TemporaryDirectory() as tmp:
++        a = _compile_run(plain, names[0], tmp, "plain")
++        b = _compile_run(done, names[0], tmp, "saves")
++    assert a == b, (a, b)
++
++
++@pytest.mark.parametrize("funcs", CASES)
++def test_the_registers_go_into_locals_after_the_saves(funcs):
++    # x87_locals reads the rewritten pushes and pops as register statements
++    if not (shutil.which("gcc") or shutil.which("clang")):
++        pytest.skip("C compiler unavailable")
++    pend, names, out, kept, lines = _run_pass(funcs, True)
++    t = touched.analyse(lines)
++    done = {}
++    for n in names:
++        x, why = localise_x87(out[n][0], FP_STACK_MACROS, FP_STACK_UNDEFS, x87=True, regs=True, kept=kept,
++                              touched=t)
++        assert why is None or n != names[0], (n, why)
++        done[n] = x if why is None else out[n][0]
++    protos = "".join("static void %s(void);\n" % n for n in names)
++    plain = protos + "\n".join(_body(p.lines) for p in pend.values())
++    both = protos + "\n".join(_body(done[n]) for n in names)
++    with tempfile.TemporaryDirectory() as tmp:
++        a = _compile_run(plain, names[0], tmp, "plain")
++        b = _compile_run(both, names[0], tmp, "both")
++    assert a == b, (a, b)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-q"]))
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index bd89775..7e8c7cf 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -603,6 +603,8 @@ class FunctionTranslator:
+         self.stack_icall = False
+         self.stack_align = False
+         self.stack_alloca = False
++        # --stack-saves: the slots pushes and pops reach (saved registers) in locals too
++        self.stack_saves = False
+         self.stack_frames = Frames()
+         self.arg_windows = {}
+         self.summaries = {}
+@@ -4080,7 +4082,7 @@ class BatchTranslator:
+         if t.stack_locals:
+             t.ret_deltas = ret_deltas(pending, exact=t.stack_deltas)
+             t.stack_frames = Frames(t.stack_icall, t.stack_align,
+-                                    alloca_probes(pending) if t.stack_alloca else ())
++                                    alloca_probes(pending) if t.stack_alloca else (), t.stack_saves)
+             if t.stack_reach:
+                 t.arg_windows = arg_windows(pending, summaries, t.kept, t.ret_deltas, carry=t.stack_deltas,
+                                             frames=t.stack_frames)

@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 05 Nov 2026 07:57:14 -0500
+Subject: [PATCH] recomp: --rc-livein passes as arguments only the registers a function may read first
+
+With --reg-args each function takes as C arguments every integer register
+its own body names (esp and eax always). A register the function, with all
+it calls, writes on every path before it reads it gains nothing from being
+passed: the caller has to have it in a register at the call for nothing,
+and the callee holds it as written from its entry, so that a write-back the
+body does before its own write stores the value it was given.
+
+--rc-livein leaves those out of the arguments (livein.analyse: written on
+every path, not read first; --callee-livein already spares the caller's
+write-back of them). esp and eax stay arguments: they come back in the
+value. A register left out is loaded from its global at the entry, as every
+register the body names but does not take is, and nothing reads that value.
+---
+ tools/recomp/__main__.py   |    5 +++++
+ tools/recomp/livein.py     |    8 ++++----
+ tools/recomp/translator.py |   17 +++++++++++++++--
+ 3 files changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -375,6 +375,10 @@
+                         help="With --reg-locals and --keep-preserved: a register (integer, SSE, the x87 compare "
+                              "state) kept in a local goes back to memory only where something may still read "
+                              "it there: a callee, or a caller after the return (livein.live_out)")
++    parser.add_argument("--rc-livein", action="store_true",
++                        help="With --reg-args: a function does not take as arguments the registers it "
++                             "(with all it calls) writes on every path before reading them; esp and eax "
++                             "always")
+     parser.add_argument("--ret-unread", action="store_true",
+                         help="With --stack-locals: a direct call to a function that neither reads "
+                              "nor writes its return address, nor does anything it calls, moves "
+@@ -478,6 +482,7 @@
+     translator.translator.callee_livein = args.callee_livein
+     translator.translator.reg_args = args.reg_args
+     translator.translator.live_out = args.live_out
++    translator.translator.rc_livein = args.rc_livein
+     translator.translator.mem_disp = args.mem_disp
+     translator.translator.stack_disp = args.stack_disp
+ 
+diff --git a/tools/recomp/livein.py b/tools/recomp/livein.py
+--- a/tools/recomp/livein.py
++++ b/tools/recomp/livein.py
+@@ -368,12 +368,12 @@
+     return [fn(item) for item in items]
+ 
+ 
+-def unread(functions, map=None):
++def unread(functions, map=None, summary=None):
+     """{C name: the register globals it writes on every path to a return and
+-    never reads before (analyse)}: a caller need not write them back before a
+-    call to it. Functions with none are left out."""
++    never reads before (analyse, or summary: what it returned)}: a caller need
++    not write them back before a call to it. Functions with none are left out."""
+     out = {}
+-    for n, (reads, writes) in analyse(functions, map).items():
++    for n, (reads, writes) in (summary if summary is not None else analyse(functions, map)).items():
+         u = writes - reads
+         if u:
+             out[n] = u
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -634,6 +634,9 @@
+         # return, a caller (--live-out, livein.live_out)
+         self.live_out = False
+         self.live = None
++        # with reg_args: a function does not take as arguments the registers
++        # it writes on every path before reading them (--rc-livein)
++        self.rc_livein = False
+         self.reg_args_bodies = 0
+         self.reg_args_sites = 0
+         self.rodata_const_count = 0
+@@ -3824,15 +3827,25 @@
+             self.touched = touched.analyse(pending, map)
+             if self.x87_balanced:
+                 self.touched = touched.balanced(pending, self.touched)
++        reads = None
++        if self.callee_livein or (self.rc_livein and self.reg_args):
++            reads = livein.analyse(pending, map)
+         if self.callee_livein:
+-            self.callee_unread = livein.unread(pending, map)
++            self.callee_unread = livein.unread(pending, map, reads)
+         if self.live_out and self.callee_regs and self.reg_locals:
+             self.live = livein.live_out(pending, map)
+         if self.reg_args and self.callee_regs and self.reg_locals:
+             # every body of one function (its own signature once): each gets
+             # the second entry, whether or not its registers go into locals
++            # (--rc-livein: not those of the registers its body names that it,
++            # with all it calls, writes on every path before reading them)
++            def own(name, lines):
++                regs = touched.own_registers(lines)
++                if self.rc_livein and name in reads:
++                    regs -= reads[name][1] - reads[name][0]
++                return regs
+             self.rc_names = {
+-                name: rc_params(touched.own_registers(lines)) for name, lines in pending.items()
++                name: rc_params(own(name, lines)) for name, lines in pending.items()
+                 if sum(1 for line in lines if _SIGNATURE.fullmatch(line)) == 1
+                 and ("void %s(void)" % name) in lines}
+         counts = {}
+-- 
+2.43.0
+

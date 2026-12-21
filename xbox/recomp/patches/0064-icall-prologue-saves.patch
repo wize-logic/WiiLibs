@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 5 Nov 2026 22:30:00 -0500
+Subject: [PATCH] recomp: a register the prologue saves is no indirect call's
+ argument
+
+_fixup_icall_esp_save tells a callee-saved register's save from an
+argument in it by the function's push and pop counts: popped at least as
+often as pushed, a push of it is a save. A function that saves esi in its
+prologue and then passes esi to several methods pushes it more often than
+it pops it, so its prologue's push was taken into the first indirect
+call's arguments:
+
+    mov  eax, [g_device]
+    mov  ecx, [eax]
+    push esi                 ; the save
+    push -1
+    push 6
+    push eax
+    call [ecx+0x6c]          ; three arguments, the callee cleans them
+    mov  eax, [esp+0xc]      ; the function's first argument
+    ...                      ; esi pushed five more times, popped twice
+
+The call's failure path, and --stack-icall's frame model (which takes esp
+back to the save point after the call), put esp one slot above where the
+callee leaves it, so `[esp+0xc]` named the second argument's slot instead
+of the first (Jet Set Radio Future's 0x159650 crashed at a null object).
+The return check of --stack-icall did not see it: the next call, whose
+argument is pushed before a branch, under-counts by the same slot.
+
+A push of ebx/esi/edi/ebp in the entry block (before any label, branch,
+call or return), the first of that register, with nothing before it
+naming it, in a function that pops it, now ends the argument run: under
+the Xbox's conventions (stdcall, cdecl, thiscall, fastcall) the caller's
+value of those registers is never an argument. Other pushes keep the
+counts' rule, and a register never popped stays an argument.
+---
+ tools/recomp/test_call_retaddr.py | 61 +++++++++++++++++++++++++++++++
+ tools/recomp/translator.py        | 64 +++++++++++++++++++++++++++++++++
+ 2 files changed, 125 insertions(+)
+
+diff --git a/tools/recomp/test_call_retaddr.py b/tools/recomp/test_call_retaddr.py
+--- a/tools/recomp/test_call_retaddr.py
++++ b/tools/recomp/test_call_retaddr.py
+@@ -198,6 +198,67 @@
+     assert save_idx < first_arg, "\n".join(out)
+ 
+ 
++def test_icall_save_stops_at_a_prologue_save_pushed_again_as_arguments():
++    # A function whose prologue saves esi and which then passes esi to
++    # several virtual calls: esi is pushed more often than it is popped, so
++    # the counts call every push of it an argument. The prologue's push is
++    # still a save: the run must stop at it.
++    lines = [
++        "/**",
++        " * sub_00159650",
++        " */",
++        "void sub_00159650(void)",
++        "{",
++        "    int _flags = 0; /* fallback flag var */",
++        "",
++        "loc_00159650: ;",
++        "    eax = MEM32(0x00265110u);",
++        "    ecx = MEM32(eax);",
++        "    PUSH32(esp, esi);",
++        "    PUSH32(esp, 0xFFFFFFFFu);",
++        "    PUSH32(esp, 0x6u);",
++        "    PUSH32(esp, eax);",
++        "    { uint32_t _icall_target = MEM32(ecx + 0x6C); PUSH32(esp, 0x00159660u); "
++        "RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, 0x0015965Du); } /* indirect call */",
++        "    eax = MEM32(esp + 0xC);",
++        "    esi = MEM32(eax);",
++        "    PUSH32(esp, esi);",
++        "    edx = MEM32(esi);",
++        "    { uint32_t _icall_target = MEM32(edx + 0x24); PUSH32(esp, 0x00159672u); "
++        "RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, 0x0015966Fu); } /* indirect call */",
++        "    PUSH32(esp, 0x0u);",
++        "    PUSH32(esp, esi);",
++        "    { uint32_t _icall_target = MEM32(eax + 0x20); PUSH32(esp, 0x0015967Au); "
++        "RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, 0x00159677u); } /* indirect call */",
++        "    POP32(esp, esi);",
++        "    esp += 0x14; return;",
++    ]
++    out = _fixup_icall_esp_save(lines)
++    first_save = next(i for i, l in enumerate(out) if "_icall_esp = g_esp" in l)
++    prologue = next(i for i, l in enumerate(out) if l.strip() == "PUSH32(esp, esi);")
++    first_arg = next(i for i, l in enumerate(out) if l.strip() == "PUSH32(esp, 0xFFFFFFFFu);")
++    assert prologue < first_save < first_arg, "\n".join(out)
++    # the later pushes of esi are arguments, as before
++    saves = [i for i, l in enumerate(out) if "_icall_esp = g_esp" in l]
++    assert [out[i + 1].strip() for i in saves[1:]] == [
++        "PUSH32(esp, esi);", "PUSH32(esp, 0x0u);"], "\n".join(out)
++
++
++def test_icall_save_takes_an_unpopped_entry_push_as_an_argument():
++    # A register pushed at the entry but never popped is not a save: its
++    # push stays an argument (the counts' rule).
++    lines = [
++        "    eax = MEM32(esp + 0x4);",
++        "    PUSH32(esp, edi);",
++        "    PUSH32(esp, 0x00120010u); RECOMP_ICALL_SAFE(eax, _icall_esp); /* indirect call */",
++        "    esp += 0x4; return;",
++    ]
++    out = _fixup_icall_esp_save(lines)
++    save_idx = next(i for i, l in enumerate(out) if "_icall_esp = g_esp" in l)
++    arg = next(i for i, l in enumerate(out) if l.strip() == "PUSH32(esp, edi);")
++    assert save_idx < arg, "\n".join(out)
++
++
+ def _run():
+     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+     for fn in fns:
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -224,6 +224,65 @@
+         "RECOMP_ICALL_SAFE_CC", "RECOMP_ICALL_SAFE_AT_CC"))
+ 
+ 
++_CALLEE_SAVED = ("ebx", "esi", "edi", "ebp")
++
++
++def _prologue_saves(lines):
++    """
++    The indices of the PUSH32 lines that save a callee-saved register in the
++    function's prologue: the first push of the register, in the entry block
++    (before any label, branch, call or return), with nothing before it naming
++    the register, in a function that pops it somewhere.
++
++    The caller's value of ebx/esi/edi/ebp is no argument under the Xbox's
++    conventions (stdcall, cdecl, thiscall and fastcall pass in ecx/edx and on
++    the stack), so such a push is the function saving it, even where the
++    register is pushed again later as an argument more often than it is
++    popped -- the case the push and pop counts of _fixup_icall_esp_save call
++    an argument. `push esi; push -1; push 6; push eax; call [ecx+0x6c]` at a
++    function's entry, esi pushed five more times as an argument and popped
++    at two returns, had its save taken into the call's arguments: the failure
++    path (and --stack-icall's frame) put esp one slot above the call's.
++    A register the function never pops is left to the counts (a function
++    that pushes it as an argument and never restores it).
++    """
++    import re
++    named = set()
++    found = set()
++    popped = {reg for reg in _CALLEE_SAVED
++              if any("POP32(esp, %s)" % reg in line for line in lines)}
++    # (the body: after the function's opening brace when the lines hold its
++    # header; its own entry label, before any statement, is no join)
++    body = next((k + 1 for k, ln in enumerate(lines) if ln.strip() == "{"), 0)
++    started = False
++    for i in range(body, len(lines)):
++        stripped = lines[i].strip()
++        if not stripped or stripped.startswith(("//", "/*", "*")):
++            continue
++        if re.match(r'^loc_[0-9A-Fa-f]+:', stripped) and not started:
++            continue
++        # the preamble's own setting of ebp (`uint32_t ebp = 0;`,
++        # `ebp = g_ebp;`) is the caller's value, not a write
++        if re.match(r'^(uint32_t )?(ebx|esi|edi|ebp) = (0|g_\2);', stripped):
++            continue
++        if ("_flags" in stripped or "_fa" in stripped) and not started:
++            continue  # the flag temporaries' declarations
++        started = True
++        if (re.match(r'^loc_[0-9A-Fa-f]+:', stripped) or 'goto ' in stripped
++                or 'return' in stripped or stripped.startswith('if (')
++                or '/* call 0x' in stripped or 'RECOMP_ICALL' in stripped
++                or stripped.startswith('switch')):
++            break
++        push = re.match(r'^PUSH32\(esp, (\w+)\);$', stripped)
++        if push and push.group(1) in _CALLEE_SAVED and push.group(1) not in named:
++            if push.group(1) in popped:
++                found.add(i)
++            named.add(push.group(1))
++            continue
++        named.update(re.findall(r'\b(ebx|esi|edi|ebp)\b', stripped))
++    return found
++
++
+ def _fixup_icall_esp_save(lines):
+     """
+     Post-process generated C lines to insert _icall_esp save points.
+@@ -259,6 +318,7 @@
+         if 0 < sum("PUSH32(esp, %s)" % reg in line for line in lines)
+         <= sum("POP32(esp, %s)" % reg in line for line in lines)
+     )
++    prologue = _prologue_saves(lines)
+     result = []
+     # Find indices of all ICALL_SAFE lines
+     icall_indices = []
+@@ -294,6 +354,10 @@
+             # not to the call's arguments; the run ends here.
+             if any(stripped.startswith(save) for save in saves):
+                 break
++            # ...and so does one the prologue pushes before anything touches it,
++            # whatever the counts say (_prologue_saves).
++            if j in prologue:
++                break
+             # Check if this is a PUSH32 line (arg push)
+             if stripped.startswith('PUSH32(esp,'):
+                 first_push_idx = j
+--
+2.43.0
+

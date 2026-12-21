@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 05 Nov 2026 11:17:29 -0500
+Subject: [PATCH] recomp: --x87-sync-calls takes only the x87 state and the registers a callee may touch through memory around a call whose x87 effect is not known
+
+With --callee-regs a direct call to a function whose registers are known
+(touched.py) writes back and loads again only the registers the callee
+may touch; the caller's other locals stay. When the callee touches the x87
+stack the caller's x87 positions survive the call only if the callee is
+balanced or its effect on the stack is known (--x87-balanced,
+--x87-calls). Any other x87 callee made the call a full sync: every
+register local and the x87 state written back before it and all loaded
+again after it, in every caller, whether the caller had x87 values or not.
+
+--x87-sync-calls makes such a call a call node of its own kind: the
+caller's x87 positions still on the stack and written since memory was
+current go back with g_fp_top (as before a sync), and after the call the
+x87 base is g_fp_top again and every position is loaded from it, the
+state a sync leaves; but only the integer and SIMD registers the callee
+may touch go to memory and back. A caller with no x87 state in locals pays
+nothing for the stack. The same values in the same order: the x87 state is
+in memory across the call as before, and a register the callee never
+names is one its global does not change.
+---
+ tools/recomp/__main__.py            |    5 +++++
+ tools/recomp/test_x87_sync_calls.py |   70 ++++++++++++++++++++++++++++++++++++++++
+ tools/recomp/translator.py          |   17 ++++++++++++++---
+ tools/recomp/x87_locals.py          |   84 ++++++++++++++++++++++++++++++++++++++++------------------------
+ 4 files changed, 149 insertions(+), 27 deletions(-)
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -341,6 +341,10 @@
+                              "known (a float result left in st(0), an operand popped, as __ftol: "
+                              "x87_relaxed.x87_effect); the caller writes back only the slots it uses "
+                              "and loads only those it may have written or pushed (touched.with_effects)")
++    parser.add_argument("--x87-sync-calls", action="store_true",
++                        help="With --callee-regs: around a direct call to a callee whose effect on the x87 "
++                             "stack is not known, the x87 state goes to memory and back and only the "
++                             "registers the callee may touch do, instead of every local (x87_locals)")
+     parser.add_argument("--stack-locals", action="store_true",
+                         help="Keep a function's own stack slots that nothing else can reach "
+                              "(their address never leaves the function but to a call) in C "
+@@ -492,6 +496,7 @@
+     translator.translator.callee_regs = args.callee_regs
+     translator.translator.x87_balanced = args.x87_balanced
+     translator.translator.x87_calls = args.x87_balanced and args.x87_calls
++    translator.translator.x87_sync_calls = args.callee_regs and args.x87_sync_calls
+     translator.translator.stack_locals = args.stack_locals
+     translator.translator.stack_deltas = args.stack_deltas
+     translator.translator.stack_reach = args.stack_reach
+diff --git a/tools/recomp/test_x87_sync_calls.py b/tools/recomp/test_x87_sync_calls.py
+new file mode 100644
+--- /dev/null
++++ b/tools/recomp/test_x87_sync_calls.py
+@@ -0,0 +1,70 @@
++"""
++--x87-sync-calls (x87_locals.py): a callee whose effect on the x87 stack is not
++known costs its caller the x87 state, through memory, not every register.
++"""
++
++import os
++import re
++import sys
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import touched  # noqa: E402
++from tools.recomp.translator import FP_STACK_MACROS, FP_STACK_UNDEFS  # noqa: E402
++from tools.recomp.x87_locals import localise_x87  # noqa: E402
++
++
++def _fn(name, body):
++    return ["void %s(void)" % name, "{"] + body + ["}", ""]
++
++
++def _around(out, what):
++    i = [k for k, line in enumerate(out) if what in line][0]
++    return out[i - 1], out[i], out[i + 1]
++
++
++_X87_CALLER = FP_STACK_MACROS + [
++    "    ebx = MEM32(0x2004);", "    fp_push(MEMF(0x2010));", "    MEMF_SET(0x2014, (float)fp_pop());",
++    "    PUSH32(esp, 0x00001010u); RECOMP_ABI_CALL(0x00002000u, sub_00002000); /* call 0x00002000 */",
++    "    fp_push(MEMF(0x2018));", "    MEMF_SET(0x201C, (float)fp_pop());",
++    "    MEM32(0x2008) = ebx;", "    return;"] + FP_STACK_UNDEFS
++
++
++def test_a_callee_of_unknown_x87_effect_costs_the_x87_state_only():
++    t = {"sub_00002000": frozenset({"g_eax", touched.X87})}
++    out, why = localise_x87(_fn("f", _X87_CALLER), FP_STACK_MACROS, FP_STACK_UNDEFS, x87=True, regs=True,
++                            touched=t, x87_sync=True)
++    assert why is None, why
++    text = "\n".join(out)
++    before, call, after = _around(out, "RECOMP_ABI_CALL")
++    assert "g_ebx" not in before and "state to memory" not in before, text
++    assert re.search(r"_x87t = \(uint32_t\)g_fp_top;", after) and "the x87 stack from memory" in after, text
++    assert "_r_ebx" not in after, text
++    # the same without x87_sync: everything goes to memory and back
++    out, why = localise_x87(_fn("f", _X87_CALLER), FP_STACK_MACROS, FP_STACK_UNDEFS, x87=True, regs=True,
++                            touched=t)
++    before, call, after = _around(out, "RECOMP_ABI_CALL")
++    assert "g_ebx = _r_ebx;" in before and "state to memory" in before, out
++
++
++def test_a_callee_of_unknown_x87_effect_with_values_on_the_callers_stack():
++    # the caller's st(0) lives across the call: it goes to memory with g_fp_top, and comes back
++    t = {"sub_00002000": frozenset({"g_eax", touched.X87})}
++    body = FP_STACK_MACROS + [
++        "    fp_push(MEMF(0x2010));",
++        "    PUSH32(esp, 0x00001010u); RECOMP_ABI_CALL(0x00002000u, sub_00002000); /* call 0x00002000 */",
++        "    MEMF_SET(0x201C, (float)fp_pop());", "    return;"] + FP_STACK_UNDEFS
++    out, why = localise_x87(_fn("f", body), FP_STACK_MACROS, FP_STACK_UNDEFS, x87=True, regs=True,
++                            touched=t, x87_sync=True)
++    assert why is None, why
++    text = "\n".join(out)
++    before, call, after = _around(out, "RECOMP_ABI_CALL")
++    assert "g_fp_stack[" in before and "g_fp_top = " in before, text
++    assert "_x87t = (uint32_t)g_fp_top;" in after and "= g_fp_stack[" in after, text
++
++
++if __name__ == "__main__":
++    for name, fn in sorted(globals().items()):
++        if name.startswith("test_"):
++            fn()
++    print("ok")
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -500,7 +500,7 @@
+ _FINISH_COUNTERS = ("stack_slots", "stack_accesses", "kept_sites",
+                     "rodata_const_count", "ret_unread_sites", "mem_disp_count",
+                     "reg_args_bodies", "reg_args_sites", "status_dead_count",
+-                    "x87_relaxed_ops", "x87_pc53_ops")
++                    "x87_relaxed_ops", "x87_pc53_ops", "x87_sync_sites")
+ _FINISH_TALLIES = ("stack_stats", "x87_stats")
+ 
+ # --reg-args: a generated function's signature, and the calls of one by name
+@@ -624,6 +624,12 @@
+         # keeps the caller's other x87 positions in their locals too
+         # (--x87-calls, touched.with_effects)
+         self.x87_calls = False
++        # with callee_regs: a direct call to a callee whose effect on the x87
++        # stack is not known takes the x87 state through memory and keeps
++        # the registers it does not touch in their locals, instead of
++        # writing every local back (--x87-sync-calls, x87_locals)
++        self.x87_sync_calls = False
++        self.x87_sync_sites = 0
+         self.touched = {}
+         # a plain direct call does not write back the registers the callee
+         # writes on every path before it reads them (--callee-livein, livein.py)
+@@ -3944,7 +3950,8 @@
+         if self.reg_locals or (has_fpu and self.x87_locals):
+             out, why = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS,
+                                     x87=self.x87_locals, regs=self.reg_locals,
+-                                    kept=self.kept, touched=self.touched, unread=self.callee_unread, rc=rc, live=live)
++                                    kept=self.kept, touched=self.touched, unread=self.callee_unread, rc=rc, live=live,
++                                    x87_sync=self.x87_sync_calls)
+             rc_body = why is None and self.reg_locals
+             key = why or "in locals"
+             if why is not None and self.x87_locals and self.reg_locals:
+@@ -3955,7 +3962,8 @@
+                 # in its global (a load and a store around each use).
+                 regs_only, why_regs = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS,
+                                                    x87=False, regs=True, kept=self.kept,
+-                                                   touched=self.touched, unread=self.callee_unread, rc=rc, live=live)
++                                                   touched=self.touched, unread=self.callee_unread, rc=rc, live=live,
++                                                   x87_sync=self.x87_sync_calls)
+                 if why_regs is None:
+                     out, key = regs_only, "registers in locals, x87 not: " + why
+                     rc_body = True
+@@ -3963,6 +3971,7 @@
+             self.x87_stats[key] = self.x87_stats.get(key, 0) + 1
+             if self.kept:
+                 self.kept_sites += sum(line.count("kept across the call") for line in lines)
++            self.x87_sync_sites += sum(line.count("the x87 stack from memory") for line in lines)
+ 
+         if self.rodata_consts:
+             text, n = const_load_rewrite("\n".join(lines), self.xbe_data)
+@@ -4557,6 +4566,8 @@
+         if getattr(self.translator, "x87_balanced", False):
+             stats["x87_balanced"] = sum(1 for t in self.translator.touched.values()
+                                         if touched.X87_BALANCED in t)
++        if getattr(self.translator, "x87_sync_calls", False):
++            stats["x87_sync_calls"] = self.translator.x87_sync_sites
+         if getattr(self.translator, "x87_calls", False):
+             stats["x87_calls"] = sum(1 for t in self.translator.touched.values()
+                                      if any(g.startswith(touched.X87_EFFECT) for g in t))
+diff --git a/tools/recomp/x87_locals.py b/tools/recomp/x87_locals.py
+--- a/tools/recomp/x87_locals.py
++++ b/tools/recomp/x87_locals.py
+@@ -461,7 +461,7 @@
+ 
+ class _Node:
+     __slots__ = ("first", "last", "code", "kind", "gotos", "terminal", "label", "x87", "keeps", "touch", "skip",
+-                 "rc")
++                 "rc", "x87sync")
+ 
+     def __init__(self, first, last):
+         self.first, self.last = first, last
+@@ -471,6 +471,7 @@
+         self.touch = frozenset()  # a "call": the register globals the callee may touch (touched.py)
+         self.skip = frozenset()   # a direct call: the register globals the callee writes before reading (livein.py)
+         self.rc = None            # a "call" to a function that takes the registers as arguments (reg_args)
++        self.x87sync = False      # a "call" around which the x87 state goes to memory and back (x87_sync)
+ 
+ 
+ def _body_bounds(lines, macros, undefs):
+@@ -630,7 +631,7 @@
+ 
+ 
+ def localise_x87(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None,
+-                 rc=None, live=None):
++                 rc=None, live=None, x87_sync=False):
+     """lines: one function as translate_function emits it. Returns (lines,
+     None) with the x87 state (x87) and the registers (regs) in locals,
+     or (lines unchanged, reason). kept (with regs): {callee name: the globals
+@@ -649,10 +650,16 @@
+     arguments, for the caller to give it the signature (rc_signature).
+     live (with regs): (livein.Live, this function's name), for --live-out; a
+     register goes back to memory only where something may still read it
+-    there (livein.body_live), not wherever its local was written."""
++    there (livein.body_live), not wherever its local was written.
++    x87_sync (with regs, --x87-sync-calls): a plain direct call to a callee
++    that touches the x87 stack in a way not known (neither balanced nor of a
++    known effect) is a call too: the x87 state goes to memory before it and
++    comes back after it (memory is the truth for the stack there, as after a
++    call this pass cannot see through), and only the registers the callee
++    may touch go to memory and back."""
+     try:
+         return _localise(lines, macros, undefs, x87, regs, kept or {}, touched or {}, unread or {},
+-                         rc if regs else None, live if regs else None), None
++                         rc if regs else None, live if regs else None, x87_sync and regs), None
+     except _NotLocal as e:
+         return lines, str(e)
+ 
+@@ -776,24 +783,30 @@
+                           r"\s*(?:\x01\d+\x02)?\s*")
+ 
+ 
+-def _touched_by(code, touched, x87=True):
+-    """The register globals a plain direct call may read or write (touched.py),
+-    esp included (the call pushes on it), or None: not a plain direct call, a
+-    callee that may touch any register, or one that touches the x87 stack in a
+-    way the caller's x87 locals do not survive. With "x87 balanced" in its set
+-    the callee leaves the stack as deep as it found it and names no slot that
+-    was on it (x87_balanced): the caller's positions stay in their locals and
+-    only g_fp_top goes to memory, so that the callee's own start above them.
+-    With "x87 effect <need> <net>" (touched.with_effects) the callee uses only
+-    the caller's top `need` slots and leaves the stack `net` deeper: those
+-    slots go to memory too, and what it may have written or pushed is loaded
+-    after it (x87_effect_of). Without x87 (the x87 state stays in memory in
+-    this body) the stack is nothing to the caller's locals."""
++def _touched_by(code, touched, x87=True, x87_sync=False):
++    """(the register globals a plain direct call may read or write (touched.py),
++    esp included (the call pushes on it), and whether the x87 state goes to
++    memory and back around it), or None: not a plain direct call, a callee
++    that may touch any register, or one that touches the x87 stack in a way
++    the caller's x87 locals do not survive (without x87_sync). With "x87
++    balanced" in its set the callee leaves the stack as deep as it found it
++    and names no slot that was on it (x87_balanced): the caller's positions
++    stay in their locals and only g_fp_top goes to memory, so that the
++    callee's own start above them. With "x87 effect <need> <net>"
++    (touched.with_effects) the callee uses only the caller's top `need` slots
++    and leaves the stack `net` deeper: those slots go to memory too, and what
++    it may have written or pushed is loaded after it (x87_effect_of). With
++    x87_sync, a callee of neither kind: the stack goes to memory before it
++    and is loaded again after it. Without x87 (the x87 state stays in memory
++    in this body) the stack is nothing to the caller's locals."""
+     m = _DIRECT_CALL.fullmatch(code)
+     t = touched.get(m.group(1)) if m else None
+-    if t is None or (x87 and "x87" in t and x87_effect_of(t) is None):
++    if t is None:
+         return None
+-    return frozenset(t) | frozenset(("g_esp",))
++    sync = x87 and "x87" in t and x87_effect_of(t) is None
++    if sync and not x87_sync:
++        return None
++    return frozenset(t) | frozenset(("g_esp",)), sync
+ 
+ 
+ def x87_effect_of(t):
+@@ -829,7 +842,7 @@
+ 
+ 
+ def _localise(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None, rc=None,
+-              live=None):
++              live=None, x87_sync=False):
+     kept = kept or {}
+     touched = touched or {}
+     unread = unread or {}
+@@ -878,9 +891,9 @@
+             n.kind = "sync"
+             n.keeps = _kept_by(n.code, kept) if regs else frozenset()
+             n.skip = (_kept_by(n.code, unread) - n.keeps) if regs and not leaves else frozenset()
+-            t = _touched_by(n.code, touched, x87) if regs and not leaves else None
++            t = _touched_by(n.code, touched, x87, x87_sync) if regs and not leaves else None
+             if t is not None:
+-                n.kind, n.touch = "call", t
++                n.kind, (n.touch, n.x87sync) = "call", t
+                 callee = _DIRECT_CALL.fullmatch(n.code).group(1)
+                 if rc is not None and callee in rc.names:
+                     n.rc = callee
+@@ -1071,6 +1084,12 @@
+                 s = _LOADED  # registers in arguments: loaded before it (see _emit), passed from the locals
+             if _is_mem(s):
+                 out = _mem(_valid(s) - (n.touch - n.keeps))
++            elif n.x87sync:
++                # a callee whose effect on the x87 stack is not known: the caller's
++                # positions written since memory was current and g_fp_top go back
++                # before it, and every position is loaded again after it, from a
++                # new base at the depth the callee left (see _emit)
++                out = (0, frozenset(), 0, s[3] - n.touch)
+             elif x87 and "x87" in n.touch:
+                 # a balanced callee: g_fp_top is written before it (its depth) and is
+                 # the same after it; the positions stay in their locals. One whose
+@@ -1170,6 +1189,21 @@
+         what is loaded after it: the slots it may have written or pushed)."""
+         if not (flow["x87"] and "x87" in n.touch):
+             return [], []
++        if n.x87sync:
++            # its effect not known: every position still on the stack and written
++            # since memory was current goes back, with g_fp_top where the depth
++            # moved; after it the base is g_fp_top again and every position is
++            # loaded from it (the state _flow gives it: depth 0, nothing written)
++            before = ["g_fp_stack[(%s + %du) & 7u] = %s;" % (t, p & 7, _slot(p)) for p in sorted(s[1])
++                      if p >= -s[0]]
++            if s[2] != s[0]:
++                before.insert(0, "g_fp_top = (int)((%s + %du) & 7u);" % (t, (-s[0]) & 7))
++            if not base:
++                if before:
++                    raise _NotLocal("a depth without a base")
++                return [], []
++            return before, (["%s = (uint32_t)g_fp_top;" % t]
++                            + ["%s = g_fp_stack[(%s + %du) & 7u];" % (_slot(p), t, p & 7) for p in pos])
+         mine, back, _ = _x87_call_slots(s, n.touch)
+         before = ["g_fp_stack[(%s + %du) & 7u] = %s;" % (t, p & 7, _slot(p)) for p in sorted(s[1] & mine)]
+         if s[2] != s[0]:
+@@ -1278,7 +1312,8 @@
+                                  if g in used and g in n.touch and g not in n.keeps and g not in _RC_RET]
+                                 + fx_back)
+                 if back:
+-                    out.append(indent + back + " /* and back; the other locals are as they were */")
++                    out.append(indent + back + (" /* and back, the x87 stack from memory;" if n.x87sync and fx_back
++                                                else " /* and back;") + " the other locals are as they were */")
+             elif n.kind == "call" and not _is_mem(s):
+                 f = " ".join("%s = %s;" % (g, _scalar(g)) for g in _SCALARS
+                              if g in s[3] and g in n.touch and g not in n.skip and g not in here)
+@@ -1292,7 +1327,8 @@
+                 back = " ".join(["%s = %s;" % (_scalar(g), g) for g in _SCALARS
+                                  if g in used and g in n.touch and g not in n.keeps] + fx_back)
+                 if back:
+-                    out.append(indent + back + " /* and back; the other locals are as they were */")
++                    out.append(indent + back + (" /* and back, the x87 stack from memory;" if n.x87sync and fx_back
++                                                else " /* and back;") + " the other locals are as they were */")
+             elif n.kind in ("fp", "plain"):
+                 # a goto whose edge needs code gets it in a block of its own
+                 code, restore = _protect(lines[n.first])
+-- 
+2.43.0
+

@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 19 Oct 2026 11:16:31 -0400
+Subject: [PATCH] conformance: the x87 status word through fnstsw and sahf
+
+Upstream's bb2b5c7, f69a435 and 999a8c6 make sahf read AH, fprem and
+fprem1 report C2 and the quotient's low bits, and the transcendentals
+report their range in C2. Its cases check C2 after fprem; the CRT's
+argument reduction reads more than that:
+
+    again: fprem1
+           fnstsw ax
+           sahf
+           jp again        ; C2: the reduction is not finished
+
+With the thread's last compare unordered (C3, C2 and C0 set) a lifter that
+answers the flags from the last compare spins there forever, inside sin,
+cos or fmod. These cases run each after an unordered compare, on the CPU:
+fprem and fprem1 (C2 and the quotient bits in C0, C3, C1), fsin, fcos,
+fptan and fsincos in and out of range, fxam and fcompp through sahf.
+---
+ tools/conformance/cases.py | 49 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/tools/conformance/cases.py b/tools/conformance/cases.py
+index e2bf174..28e46c9 100644
+--- a/tools/conformance/cases.py
++++ b/tools/conformance/cases.py
+@@ -703,3 +703,52 @@ for _name, _setup, _count, _copy, _result in (
+         ("rep_copy_zero", ["mov esi, eax", "lea edi, [eax+16]"], 0, "rep movsd", "mov eax, [edi]")):
+     CASES.append(Case(_name, "REP copy preserves element order, direction and count",
+         ["cld"] + _setup + ["mov ecx, %d" % _count, _copy, "cld", _result], _SSE, "sse"))
++
++# The x87 status word as sahf reads it. sahf's flags are AH -- whatever put it
++# there -- and C2 (PF) is how fprem says "not finished" and the
++# transcendentals say "out of range". Each case first leaves an unordered
++# compare behind (a quiet NaN against itself: C3, C2 and C0 set), which is
++# what made the CRT's `fprem1; fnstsw ax; sahf; jp again` spin forever when
++# sahf was answered from the last compare and fprem never wrote C2.
++_UNORDERED_FIRST = ["mov dword ptr [eax+32], 0", "mov dword ptr [eax+36], 07FF80000h",
++                    "fld qword ptr [eax+32]", "fld st(0)", "fucompp"]
++# Quotients with odd and even low bits, both signs, ties (6.5 and 7.5 by 1
++# round to 6 and 8 for fprem1, truncate to 6 and 7 for fprem), and exponents
++# close enough (under 64 apart) that the hardware finishes in one step.
++_FPREM = [(100.0, 7.0), (-100.0, 7.0), (100.0, -7.0), (7.0, 100.0),
++          (-3.25, 0.5), (2.5, 2.0), (-2.5, 2.0), (5.5, 2.0), (1e10, 3.0),
++          (17.0, 3.0), (-17.0, -3.0), (0.0, 1.0), (-0.0, 1.0), (6.5, 1.0),
++          (7.5, 1.0), (-7.5, 1.0), (1e15, 0.1), (3.0, 3.0), (29.0, 4.0)]
++_TRIG = [(0.5, 0.0), (-2.0, 0.0), (3.0, 0.0), (1e19, 0.0), (-1e300, 0.0),
++         (float("inf"), 0.0), (float("nan"), 0.0)]
++CASES += [
++    Case("fpu_fprem1_status", "fprem1 clears C2 and reports the quotient's low bits",
++         _UNORDERED_FIRST + ["fld qword ptr [eax+16]", "fld qword ptr [eax]", "fprem1",
++                             "fnstsw ax", "sahf", "setp cl", "fstp st(1)",
++                             "and eax, 04700h", "or al, cl"], _FPREM, "fpu"),
++    Case("fpu_fprem_status", "fprem: the truncated quotient's low bits, C2 clear",
++         _UNORDERED_FIRST + ["fld qword ptr [eax+16]", "fld qword ptr [eax]", "fprem",
++                             "fnstsw ax", "sahf", "setp cl", "fstp st(1)",
++                             "and eax, 04700h", "or al, cl"], _FPREM, "fpu"),
++    Case("fpu_fsin_c2", "fsin clears C2 in range; out of range st0 stays and C2 is set",
++         _UNORDERED_FIRST + ["fld qword ptr [eax]", "fsin", "fnstsw ax", "sahf",
++                             "setp cl", "and eax, 0400h", "or al, cl"], _TRIG, "fpu", tol=1e-15),
++    Case("fpu_fcos_c2", "fcos reports its range in C2 the same way",
++         _UNORDERED_FIRST + ["fld qword ptr [eax]", "fcos", "fnstsw ax", "sahf",
++                             "setp cl", "and eax, 0400h", "or al, cl"], _TRIG, "fpu", tol=1e-15),
++    Case("fpu_fptan_c2", "fptan pushes 1.0 only in range, and says which in C2",
++         _UNORDERED_FIRST + ["fld qword ptr [eax]", "fptan", "fnstsw ax", "sahf",
++                             "setp cl", "and eax, 0400h", "or al, cl"], _TRIG, "fpu", tol=1e-15),
++    Case("fpu_fsincos_c2", "fsincos pushes the cosine only in range",
++         _UNORDERED_FIRST + ["fld qword ptr [eax]", "fsincos", "fnstsw ax", "sahf",
++                             "setp cl", "and eax, 0400h", "or al, cl"], _TRIG, "fpu", tol=1e-15),
++    Case("fpu_fxam_sahf", "fxam's class bits reach CF, PF and ZF through sahf",
++         _UNORDERED_FIRST + ["fld qword ptr [eax]", "fxam", "fnstsw ax", "sahf",
++                             "setc cl", "setp dl", "setz al", "fstp st(0)", "shl al, 2",
++                             "shl dl, 1", "or al, dl", "or al, cl", "movzx eax, al"],
++         _FP_NAN + [(5e-324, 0.0), (-float("inf"), 0.0)], "fpu"),
++    Case("fpu_fcom_sahf", "fcompp; fnstsw ax; sahf: CF, ZF and PF are C0, C3 and C2",
++         ["fld qword ptr [eax+16]", "fld qword ptr [eax]", "fcompp", "fnstsw ax", "sahf",
++          "seta cl", "setb ch", "setz dl", "setp dh", "shl ch, 1", "shl dl, 2", "shl dh, 3",
++          "or cl, ch", "or cl, dl", "or cl, dh", "movzx eax, cl"], _FP_NAN, "fpu"),
++]

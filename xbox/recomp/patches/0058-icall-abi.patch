@@ -1,0 +1,534 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 05 Nov 2026 11:17:29 -0500
+Subject: [PATCH] recomp: --icall-abi takes an indirect call's callee to keep the x86 calling convention, so a function that makes one is known to its callers
+
+touched.py leaves a function unknown -- it may touch every register --
+when it calls anything that is not a generated function by name, and an
+indirect call is the commonest such thing: a function that makes one, or
+calls one that does, makes every call to it a full sync, every register
+local written back before it and loaded again after it. In Halo 4119 of
+7119 functions were unknown, 742 because of an indirect call of their own.
+
+The callee of an indirect call is a function whose address was taken, and
+such a function has the x86 calling convention whatever the compiler did
+with the functions it saw every call of: it takes its arguments from esp,
+ecx and edx, may change eax, ecx, edx, esp, the x87 state and the SSE and
+MMX registers, and gives ebx, esi and edi back without reading them (a
+save and restore of a stale value gives the stale value back). --icall-abi
+takes it at its word:
+
+  * touched.analyse: an indirect call of a computed target
+    (RECOMP_ICALL_SAFE_AT and _CC) and a tail call through a pointer in
+    memory (`RECOMP_ITAIL(MEM32(...))`, `jmp [ecx + 8]` and the import
+    thunks) touch ABI_CALL. A jump table's last resort (`RECOMP_ITAIL(_jt)`
+    after a goto for each target the table holds) runs only when the table
+    holds something else, and its targets are labels of the same function,
+    whose code the function's own registers already cover: it adds
+    nothing. A call into code the lifter could not decode (RECOMP_ITAIL of
+    an address), an indexed jump and a manual call by address stay unknown.
+    A guarded call's counters, the int 0x2d debug service (it logs) and
+    expm1 (libm) touch no register.
+  * What such a callee does to the x87 stack is not known (a float result
+    or none), and x87_relaxed's effects take an unknown call for one that
+    leaves the stack alone; X87_ICALL marks a function that makes one,
+    itself or below, which is then never balanced and has no effect: its
+    callers take the x87 state through memory (--x87-sync-calls).
+  * x87_locals: the indirect call itself is a call node, ABI_CALL and the
+    registers its target names (the statement runs against memory) go to
+    memory and back, and ebx, esi and edi stay in the caller's locals.
+
+It is a claim about the title's indirect callees (setjmp, SEH funclets
+and the like are not reached by an indirect call of their caller's own
+convention), so it is an option; a runtime can check it in a run (WiiLibs'
+header: -DRECOMP_ICALL_ABI_CHECK gives the callee values of ebx, esi and
+edi it was never given and checks that they come back).
+---
+ tools/recomp/__main__.py       |    7 +++++++
+ tools/recomp/test_icall_abi.py |  117 ++++++++++++++++++++++++++++++++++++++++
+ tools/recomp/touched.py        |   83 ++++++++++++++++++++++++++++++++++++++++-------
+ tools/recomp/translator.py     |   18 ++++++++++++++----
+ tools/recomp/x87_locals.py     |   47 ++++++++++++++++++++++++++++++++++++-----------
+ 5 files changed, 250 insertions(+), 22 deletions(-)
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -341,6 +341,12 @@
+                              "known (a float result left in st(0), an operand popped, as __ftol: "
+                              "x87_relaxed.x87_effect); the caller writes back only the slots it uses "
+                              "and loads only those it may have written or pushed (touched.with_effects)")
++    parser.add_argument("--icall-abi", action="store_true",
++                        help="With --callee-regs: an indirect call (a computed target, a tail call through a "
++                             "pointer in memory) reaches a function of the x86 calling convention, which may "
++                             "touch eax, ecx, edx, esp, the x87 state and the SSE and MMX registers and gives "
++                             "ebx, esi and edi back without reading them: a function that makes one is known "
++                             "to its callers, and the call keeps those three in the caller's locals (touched.py)")
+     parser.add_argument("--x87-sync-calls", action="store_true",
+                         help="With --callee-regs: around a direct call to a callee whose effect on the x87 "
+                              "stack is not known, the x87 state goes to memory and back and only the "
+@@ -496,6 +502,7 @@
+     translator.translator.callee_regs = args.callee_regs
+     translator.translator.x87_balanced = args.x87_balanced
+     translator.translator.x87_calls = args.x87_balanced and args.x87_calls
++    translator.translator.icall_abi = args.callee_regs and args.icall_abi
+     translator.translator.x87_sync_calls = args.callee_regs and args.x87_sync_calls
+     translator.translator.stack_locals = args.stack_locals
+     translator.translator.stack_deltas = args.stack_deltas
+diff --git a/tools/recomp/test_icall_abi.py b/tools/recomp/test_icall_abi.py
+new file mode 100644
+--- /dev/null
++++ b/tools/recomp/test_icall_abi.py
+@@ -0,0 +1,117 @@
++"""
++--icall-abi (touched.py, x87_locals.py): an indirect call's callee keeps the
++x86 calling convention: it may touch touched.ABI_CALL and gives ebx, esi
++and edi back without reading them.
++"""
++
++import os
++import sys
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import touched  # noqa: E402
++from tools.recomp.translator import FP_STACK_MACROS, FP_STACK_UNDEFS  # noqa: E402
++from tools.recomp.x87_locals import localise_x87  # noqa: E402
++
++
++def _fn(name, body):
++    return ["void %s(void)" % name, "{"] + body + ["}", ""]
++
++
++_ICALL = ("    { uint32_t _icall_target = MEM32(esi + 0x48); PUSH32(esp, 0x00003010u); "
++          "RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, 0x0000300Cu); } /* indirect call */")
++
++
++def _funcs():
++    return {
++        # an indirect call through a pointer esi points at
++        "sub_00003000": _fn("sub_00003000", ["    { uint32_t _icall_esp = g_esp;", _ICALL, "    }",
++                                             "    return;"]),
++        # its caller, which names ebx itself
++        "sub_00004000": _fn("sub_00004000", ["    ebx = 1;",
++                                             "    PUSH32(esp, 0x00004008u); RECOMP_ABI_CALL(0x00003000u, sub_00003000);",
++                                             "    return;"]),
++        # a kernel import thunk, a call by address, a jump table's last resort
++        "sub_00005000": _fn("sub_00005000", ["    g_seh_ebp = ebp; RECOMP_ITAIL(MEM32(0x1D6730)); return;"]),
++        "sub_00006000": _fn("sub_00006000", ["    g_seh_ebp = ebp; RECOMP_ITAIL(0x00123456u); return;"]),
++        "sub_00007000": _fn("sub_00007000", ["    { uint32_t _jt = MEM32(edx * 4 + 0x7100); /* switch: 1 entries, 1 targets */",
++                                             "    if (_jt == 0x00007010u) goto loc_00007010;",
++                                             "    g_seh_ebp = ebp; RECOMP_ITAIL(_jt); return; }",
++                                             "loc_00007010: ;", "    eax = 2;", "    return;"]),
++        # a jump through a table that is not a switch the lifter saw
++        "sub_00008000": _fn("sub_00008000", ["    g_seh_ebp = ebp; RECOMP_ITAIL(MEM32(ecx * 4 + 0x8100)); return;"]),
++        # a wrapper's body (sub_00009000 is hand-written), and a caller of the wrapper
++        "sub_00009000_gen": _fn("sub_00009000_gen", ["    eax = MEM32(esp + 4);", "    esp += 8;", "    return;"]),
++        "sub_0000A000": _fn("sub_0000A000", ["    PUSH32(esp, 0x0000A008u); RECOMP_ABI_CALL(0x00009000u, sub_00009000);",
++                                             "    return;"]),
++    }
++
++
++def test_without_the_options_an_indirect_call_or_a_wrapper_may_touch_anything():
++    t = touched.analyse(_funcs())
++    for n in ("sub_00003000", "sub_00004000", "sub_00005000", "sub_00006000", "sub_00007000", "sub_0000A000"):
++        assert n not in t, (n, t.get(n))
++
++
++def test_an_indirect_call_touches_what_the_convention_lets_it():
++    t = touched.analyse(_funcs(), icall_abi=True)
++    # the call reads esi (its target) and may touch what ABI_CALL names; never ebx, edi
++    assert t["sub_00003000"] == touched.ABI_CALL | {"g_esi"}, sorted(t["sub_00003000"])
++    assert t["sub_00004000"] == touched.ABI_CALL | {"g_esi", "g_ebx"}, sorted(t["sub_00004000"])
++    assert t["sub_00005000"] == touched.ABI_CALL, sorted(t["sub_00005000"])
++    # a jump table's last resort reaches its own labels: what the body names
++    assert t["sub_00007000"] == {"g_edx", "g_eax"}, sorted(t["sub_00007000"])
++    # a call by address, an indexed jump: unknown still
++    assert "sub_00006000" not in t and "sub_00008000" not in t, t
++    # a wrapper without --manual-abi: unknown
++    assert "sub_0000A000" not in t and "sub_00009000" not in t, t
++
++
++def test_an_indirect_call_leaves_the_x87_stack_unknown():
++    funcs = _funcs()
++    funcs["sub_0000B000"] = _fn("sub_0000B000", FP_STACK_MACROS + [
++        "    fp_push(1.0);", "    fp_pop();",
++        "    PUSH32(esp, 0x0000B008u); RECOMP_ABI_CALL(0x00003000u, sub_00003000);",
++        "    return;"] + FP_STACK_UNDEFS)
++    t = touched.with_effects(touched.balanced(funcs, touched.analyse(funcs, icall_abi=True)),
++                             {"sub_00003000": (0, 0), "sub_0000B000": (0, 0)})
++    for n in ("sub_00003000", "sub_0000B000"):
++        assert touched.X87 in t[n] and touched.X87_ICALL in t[n], sorted(t[n])
++        assert touched.X87_BALANCED not in t[n], sorted(t[n])
++        assert not any(g.startswith(touched.X87_EFFECT) for g in t[n]), sorted(t[n])
++
++
++_CALLER = ["    eax = MEM32(0x2000);", "    ebx = MEM32(0x2004);", "    esi = MEM32(0x200C);", "    ecx = eax + ebx;",
++           "    { uint32_t _icall_esp = g_esp;", _ICALL.replace("0x00003010u", "0x00001010u"), "    }",
++           "    MEM32(0x2008) = ebx + ecx + eax + esi;", "    return;"]
++
++
++def _around(out, what):
++    i = [k for k, line in enumerate(out) if what in line][0]
++    return out[i - 1], out[i], out[i + 1]
++
++
++def test_an_indirect_call_keeps_ebx_esi_edi_in_the_callers_locals():
++    out, why = localise_x87(_fn("f", _CALLER), FP_STACK_MACROS, FP_STACK_UNDEFS, x87=True, regs=True,
++                            icall_abi=True, x87_sync=True)
++    assert why is None, why
++    text = "\n".join(out)
++    before, call, after = _around(out, "RECOMP_ICALL_SAFE_AT")
++    # esi (the target's) goes to memory first; ebx does not, and neither comes back
++    assert "g_esi = _r_esi;" in before and "g_ebx" not in before, text
++    assert "ebx, esi, edi kept" in call, text
++    assert "_r_eax = g_eax;" in after and "_r_ecx = g_ecx;" in after, text
++    assert "_r_ebx" not in after and "_r_esi" not in after, text
++    assert "state to memory" not in text.split("RECOMP_ICALL_SAFE_AT")[0].split("\n")[-2], text
++    # without the option the call writes every register back and loads them all
++    out, why = localise_x87(_fn("f", _CALLER), FP_STACK_MACROS, FP_STACK_UNDEFS, x87=True, regs=True)
++    before, call, after = _around(out, "RECOMP_ICALL_SAFE_AT")
++    nxt = out[out.index(after) + 1]  # after the scope _icall_esp opened
++    assert "g_ebx = _r_ebx;" in before and "state to memory" in before and nxt.strip() == "_LOCALS_LOAD();", out
++
++
++if __name__ == "__main__":
++    for name, fn in sorted(globals().items()):
++        if name.startswith("test_"):
++            fn()
++    print("ok")
+diff --git a/tools/recomp/touched.py b/tools/recomp/touched.py
+--- a/tools/recomp/touched.py
++++ b/tools/recomp/touched.py
+@@ -20,11 +20,29 @@
+ memory accessors, fist, the libm functions) touch no register. A safe point
+ (RECOMP_BACKEDGE) may run other guest code, which leaves the registers of the
+ code it interrupts as they were (wl_xb_call_guest_preserving).
++
++With --icall-abi (analyse(icall_abi=True)) an indirect call is not unknown. Its
++target is a function whose address was taken, and such a function has the x86
++calling convention whatever the compiler did with the others (MSVC gives a
++function a convention of its own only where it sees every call): it takes its
++arguments from esp, ecx and edx, may change eax, ecx, edx, esp, the x87 state
++and the SSE and MMX registers, and gives ebx, esi and edi back as it found
++them without reading them (it may save and restore them: a stale value comes
++back stale). An indirect call (RECOMP_ICALL_SAFE_AT with a computed target), a
++tail call through a pointer in memory (`RECOMP_ITAIL(MEM32(...))`, as `jmp
++[ecx + 8]` and the kernel's import thunks) and a guarded call's bookkeeping
++then touch ABI_CALL. A jump table's last resort (`RECOMP_ITAIL(_jt)` after a
++goto for each target the table holds) runs only when the table holds something
++else; its targets are labels of the same function, whose code this function's
++own registers cover, so it adds nothing. A call into code the lifter could not
++decode (RECOMP_ITAIL of an address) and an indirect jump of another form stay
++unknown. The int 0x2d debug service (it only logs) and expm1 (libm) touch no
++register either.
+ """
+ 
+ import re
+ 
+-from .x87_locals import x87_balanced
++from .x87_locals import _match_paren, x87_balanced
+ 
+ X87 = "x87"  # the x87 stack (g_fp_top, g_fp_stack): a caller's x87 locals do not survive it
+ # with X87: the function leaves the stack as deep as it found it and names no slot that was on
+@@ -34,6 +52,10 @@
+ # finds is known (x87_relaxed.x87_effect): it uses its caller's top `need` slots and leaves the
+ # stack `net` deeper; a caller's other x87 locals survive it (with_effects)
+ X87_EFFECT = "x87 effect"
++# with X87 (--icall-abi): it makes an indirect call, itself or below, whose callee may leave a float
++# in st(0) or not: nothing is known of what it does to the stack (never balanced, no effect), as
++# x87_relaxed's effects, which take such a call for one that leaves the stack alone, do not show
++X87_ICALL = "x87 icall"
+ 
+ _REG = re.compile(r"\b(?:g_)?(eax|ecx|edx|ebx|esp|esi|edi|xmm[0-7]|mm[0-7])\b")
+ _X87_SCALAR = re.compile(r"\b(g_fp_control_word|g_fp_cmp|g_fp_cc)\b")
+@@ -61,6 +83,45 @@
+ """.split())
+ _PURE_PREFIX = ("XMM_", "MMX_")
+ 
++# --icall-abi: what a function of the calling convention may touch (above), its
++# arguments and results among them; ebx, esi and edi are not.
++ABI_CALL = frozenset(("g_eax", "g_ecx", "g_edx", "g_esp", X87, X87_ICALL, "g_fp_control_word", "g_fp_cmp",
++                      "g_fp_cc") + tuple("g_xmm%d" % i for i in range(8)) + tuple("g_mm%d" % i for i in range(8)))
++# --icall-abi: also no register (a guarded call's counters, the debug service's
++# log, a libm function)
++_PURE_ABI = frozenset(("RECOMP_ICALL_GUARD_HIT", "RECOMP_ICALL_GUARD_MISS", "recomp_debug_service", "expm1"))
++_ICALL_ABI = re.compile(r"\bRECOMP_ICALL_SAFE(?:_AT)?(?:_CC)?(?=\s*\(\s*_icall_target\b)")
++_ITAIL = re.compile(r"\bRECOMP_ITAIL\s*\(")
++
++
++def abi_statements(text):
++    """--icall-abi: (text with the indirect calls and tail calls the calling
++    convention bounds made plain -- their macro names dropped, their operands
++    kept: a register they read is read -- and whether one of them calls out:
++    ABI_CALL). An indirect tail call of another form is left as it is."""
++    text, n = _ICALL_ABI.subn("", text)
++    calls = n > 0
++    out, i = [], 0
++    for m in _ITAIL.finditer(text):
++        if m.start() < i:
++            continue
++        open_paren = m.end() - 1
++        try:
++            end = _match_paren(text, open_paren)
++        except Exception:
++            continue  # left as it is: unknown
++        arg = text[open_paren + 1:end - 1].strip()
++        if arg == "_jt":
++            out.append(text[i:m.start()] + "(void)0")
++        elif re.fullmatch(r"MEM32\s*\([^*]*\)", arg) and _match_paren(arg, arg.index("(")) == len(arg):
++            out.append(text[i:m.start()] + text[open_paren:end])
++            calls = True
++        else:
++            out.append(text[i:end])
++        i = end
++    out.append(text[i:])
++    return "".join(out), calls
++
+ 
+ def _strip(text):
+     return _STRING.sub('""', _COMMENT.sub(" ", text))
+@@ -73,14 +134,19 @@
+                      if not m.group(1).startswith(("xmm", "mm")))
+ 
+ 
+-def _of(text, names):
++def _of(text, names, icall_abi=False):
+     """(the registers the text names, the generated functions it calls, unknown)"""
++    abi = False
++    if icall_abi:
++        text, abi = abi_statements(text)
+     regs = set(m.group(1) and "g_" + m.group(1) for m in _REG.finditer(text))
+     regs |= set(_X87_SCALAR.findall(text))
+     if _FP_PC.search(text):
+         regs.add("g_fp_control_word")
+     if _X87_STACK.search(text):
+         regs.add(X87)
++    if abi:
++        regs |= ABI_CALL
+     calls, unknown = set(), False
+     for m in _FUNC.finditer(text):  # a call, or its address passed on
+         if m.group(1) in names:
+@@ -92,21 +158,23 @@
+         if name in names:
+             calls.add(name)
+         elif not (name in _PURE or name.startswith(_PURE_PREFIX)
++                  or (icall_abi and name in _PURE_ABI)
+                   or re.fullmatch(r"(S?MEM(8|16|32|64|F|D)|MEM[FD]_SET)_(D|SP)", name)):
+             unknown = True
+     return regs, calls, unknown
+ 
+ 
+-def analyse(functions, map=None):
++def analyse(functions, map=None, icall_abi=False):
+     """functions: {C name: lines of the function as translate_function makes
+     them}. Returns {C name: frozenset of the register globals (and X87) it and
+     its callees may touch} for the functions whose callees are all known; the
+     others are left out (they may touch everything). map(fn, items) ->
+-    [fn(item) ...] reads the bodies (default: here)."""
++    [fn(item) ...] reads the bodies (default: here). icall_abi: --icall-abi's
++    (above)."""
+     names = set(functions)
+     own, calls, unknown = {}, {}, set()
+     order = list(functions)
+-    read = lambda name: _of(_strip("\n".join(functions[name])), names)
++    read = lambda name: _of(_strip("\n".join(functions[name])), names, icall_abi)
+     for name, (r, c, u) in zip(order, (map or (lambda f, items: [f(i) for i in items]))(read, order)):
+         own[name], calls[name] = r, c - {name}
+         if u:
+@@ -150,7 +218,7 @@
+     is balanced when its body is, given that the calls are: each call that
+     returns ran a path that is balanced by the same argument one level
+     deeper, down to a call that makes no more."""
+-    cand = {n for n, t in touch.items() if X87 in t and n in functions}
++    cand = {n for n, t in touch.items() if X87 in t and X87_ICALL not in t and n in functions}
+     callers = {}
+     for n in cand:
+         for c in set(_FUNC.findall(_strip("\n".join(functions[n])))):
+@@ -184,7 +252,8 @@
+     out = {}
+     for n, t in touch.items():
+         e = effects.get(n)
+-        if X87 in t and X87_BALANCED not in t and e is not None and 0 <= e[0] <= 8 and -e[0] <= e[1] <= 8:
++        if (X87 in t and X87_BALANCED not in t and X87_ICALL not in t and e is not None and 0 <= e[0] <= 8
++                and -e[0] <= e[1] <= 8):
+             t = t | {"%s %d %d" % (X87_EFFECT, e[0], e[1])}
+         out[n] = t
+     return out
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -500,7 +500,7 @@
+ _FINISH_COUNTERS = ("stack_slots", "stack_accesses", "kept_sites",
+                     "rodata_const_count", "ret_unread_sites", "mem_disp_count",
+                     "reg_args_bodies", "reg_args_sites", "status_dead_count",
+-                    "x87_relaxed_ops", "x87_pc53_ops", "x87_sync_sites")
++                    "x87_relaxed_ops", "x87_pc53_ops", "icall_abi_sites", "x87_sync_sites")
+ _FINISH_TALLIES = ("stack_stats", "x87_stats")
+ 
+ # --reg-args: a generated function's signature, and the calls of one by name
+@@ -624,6 +624,12 @@
+         # keeps the caller's other x87 positions in their locals too
+         # (--x87-calls, touched.with_effects)
+         self.x87_calls = False
++        # with callee_regs: an indirect call reaches a function of the x86
++        # calling convention, which touches only touched.ABI_CALL and gives
++        # ebx, esi and edi back: a function that makes one is known, and the
++        # call itself keeps those three in the caller's locals (--icall-abi)
++        self.icall_abi = False
++        self.icall_abi_sites = 0
+         # with callee_regs: a direct call to a callee whose effect on the x87
+         # stack is not known takes the x87 state through memory and keeps
+         # the registers it does not touch in their locals, instead of
+@@ -3864,7 +3870,7 @@
+                                                              carry=self.stack_deltas, frames=self.stack_frames,
+                                                              reach=reach))
+         if self.callee_regs:
+-            self.touched = touched.analyse(pending, map)
++            self.touched = touched.analyse(pending, map, icall_abi=self.icall_abi)
+             if self.x87_balanced:
+                 self.touched = touched.balanced(pending, self.touched)
+         effects = None
+@@ -3951,7 +3957,7 @@
+             out, why = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS,
+                                     x87=self.x87_locals, regs=self.reg_locals,
+                                     kept=self.kept, touched=self.touched, unread=self.callee_unread, rc=rc, live=live,
+-                                    x87_sync=self.x87_sync_calls)
++                                    x87_sync=self.x87_sync_calls, icall_abi=self.icall_abi)
+             rc_body = why is None and self.reg_locals
+             key = why or "in locals"
+             if why is not None and self.x87_locals and self.reg_locals:
+@@ -3963,7 +3969,7 @@
+                 regs_only, why_regs = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS,
+                                                    x87=False, regs=True, kept=self.kept,
+                                                    touched=self.touched, unread=self.callee_unread, rc=rc, live=live,
+-                                                   x87_sync=self.x87_sync_calls)
++                                                   x87_sync=self.x87_sync_calls, icall_abi=self.icall_abi)
+                 if why_regs is None:
+                     out, key = regs_only, "registers in locals, x87 not: " + why
+                     rc_body = True
+@@ -3971,6 +3977,7 @@
+             self.x87_stats[key] = self.x87_stats.get(key, 0) + 1
+             if self.kept:
+                 self.kept_sites += sum(line.count("kept across the call") for line in lines)
++            self.icall_abi_sites += sum(line.count("kept: the calling convention") for line in lines)
+             self.x87_sync_sites += sum(line.count("the x87 stack from memory") for line in lines)
+ 
+         if self.rodata_consts:
+@@ -4566,6 +4573,9 @@
+         if getattr(self.translator, "x87_balanced", False):
+             stats["x87_balanced"] = sum(1 for t in self.translator.touched.values()
+                                         if touched.X87_BALANCED in t)
++        if getattr(self.translator, "icall_abi", False):
++            stats["icall_abi"] = {"call_sites": self.translator.icall_abi_sites,
++                                  "functions_known": len(self.translator.touched)}
+         if getattr(self.translator, "x87_sync_calls", False):
+             stats["x87_sync_calls"] = self.translator.x87_sync_sites
+         if getattr(self.translator, "x87_calls", False):
+diff --git a/tools/recomp/x87_locals.py b/tools/recomp/x87_locals.py
+--- a/tools/recomp/x87_locals.py
++++ b/tools/recomp/x87_locals.py
+@@ -631,7 +631,7 @@
+ 
+ 
+ def localise_x87(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None,
+-                 rc=None, live=None, x87_sync=False):
++                 rc=None, live=None, x87_sync=False, icall_abi=False):
+     """lines: one function as translate_function emits it. Returns (lines,
+     None) with the x87 state (x87) and the registers (regs) in locals,
+     or (lines unchanged, reason). kept (with regs): {callee name: the globals
+@@ -656,10 +656,14 @@
+     known effect) is a call too: the x87 state goes to memory before it and
+     comes back after it (memory is the truth for the stack there, as after a
+     call this pass cannot see through), and only the registers the callee
+-    may touch go to memory and back."""
++    may touch go to memory and back. icall_abi (with regs, --icall-abi): an
++    indirect call (RECOMP_ICALL_SAFE_AT of a computed target) is a call to a
++    callee of the calling convention: it may touch touched.ABI_CALL and the
++    registers its own statement reads, and gives ebx, esi and edi back."""
+     try:
+         return _localise(lines, macros, undefs, x87, regs, kept or {}, touched or {}, unread or {},
+-                         rc if regs else None, live if regs else None, x87_sync and regs), None
++                         rc if regs else None, live if regs else None, x87_sync and regs,
++                         icall_abi and regs), None
+     except _NotLocal as e:
+         return lines, str(e)
+ 
+@@ -783,7 +787,14 @@
+                           r"\s*(?:\x01\d+\x02)?\s*")
+ 
+ 
+-def _touched_by(code, touched, x87=True, x87_sync=False):
++# An indirect call as the lifter writes it, to a computed target (--icall-abi).
++_ICALL_STMT = re.compile(r"\s*\{ uint32_t _icall_target = ([^;{}]*); PUSH32\(esp, 0x[0-9A-Fa-f]+u\); "
++                         r"RECOMP_ICALL_SAFE(?:_AT)?(?:_CC)?\(_icall_target, _icall_esp(?:, 0x[0-9A-Fa-f]+u)?\); \}"
++                         r"\s*(?:\x01\d+\x02)?\s*")
++_ABI_KEPT = frozenset(("g_ebx", "g_esi", "g_edi"))  # what a callee of the calling convention gives back
++
++
++def _touched_by(code, touched, x87=True, x87_sync=False, icall_abi=False):
+     """(the register globals a plain direct call may read or write (touched.py),
+     esp included (the call pushes on it), and whether the x87 state goes to
+     memory and back around it), or None: not a plain direct call, a callee
+@@ -798,9 +809,19 @@
+     it may have written or pushed is loaded after it (x87_effect_of). With
+     x87_sync, a callee of neither kind: the stack goes to memory before it
+     and is loaded again after it. Without x87 (the x87 state stays in memory
+-    in this body) the stack is nothing to the caller's locals."""
++    in this body) the stack is nothing to the caller's locals. With
++    icall_abi, an indirect call of a computed target (_ICALL_STMT) too: its
++    callee may touch touched.ABI_CALL, and the statement reads the registers
++    its target names (from memory: the statement runs as it is)."""
+     m = _DIRECT_CALL.fullmatch(code)
+-    t = touched.get(m.group(1)) if m else None
++    if m:
++        t = touched.get(m.group(1))
++    else:
++        mi = _ICALL_STMT.fullmatch(code) if icall_abi else None
++        if mi is None:
++            return None
++        from .touched import ABI_CALL
++        t = ABI_CALL | frozenset("g_" + r.group(1) for r in _REG_TOKEN.finditer(mi.group(1)))
+     if t is None:
+         return None
+     sync = x87 and "x87" in t and x87_effect_of(t) is None
+@@ -842,7 +863,7 @@
+ 
+ 
+ def _localise(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None, rc=None,
+-              live=None, x87_sync=False):
++              live=None, x87_sync=False, icall_abi=False):
+     kept = kept or {}
+     touched = touched or {}
+     unread = unread or {}
+@@ -891,12 +912,14 @@
+             n.kind = "sync"
+             n.keeps = _kept_by(n.code, kept) if regs else frozenset()
+             n.skip = (_kept_by(n.code, unread) - n.keeps) if regs and not leaves else frozenset()
+-            t = _touched_by(n.code, touched, x87, x87_sync) if regs and not leaves else None
++            t = _touched_by(n.code, touched, x87, x87_sync, icall_abi) if regs and not leaves else None
+             if t is not None:
+                 n.kind, (n.touch, n.x87sync) = "call", t
+-                callee = _DIRECT_CALL.fullmatch(n.code).group(1)
+-                if rc is not None and callee in rc.names:
+-                    n.rc = callee
++                direct = _DIRECT_CALL.fullmatch(n.code)
++                if direct is None:
++                    n.keeps = _ABI_KEPT  # an indirect call (icall_abi): the convention gives them back
++                elif rc is not None and direct.group(1) in rc.names:
++                    n.rc = direct.group(1)
+         elif fp or rg:
+             n.kind = "fp"
+         else:
+@@ -1324,6 +1347,8 @@
+                 if f:
+                     out.append(indent + f + " /* what the callee may touch, to memory */")
+                 out.extend(lines[n.first:n.last + 1])
++                if _DIRECT_CALL.fullmatch(n.code) is None:
++                    out[-1] += " /* ebx, esi, edi kept: the calling convention */"
+                 back = " ".join(["%s = %s;" % (_scalar(g), g) for g in _SCALARS
+                                  if g in used and g in n.touch and g not in n.keeps] + fx_back)
+                 if back:
+-- 
+2.43.0
+

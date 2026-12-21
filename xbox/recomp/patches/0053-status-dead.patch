@@ -1,0 +1,528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 05 Nov 2026 07:57:14 -0500
+Subject: [PATCH] recomp: --status-dead drops an fnstsw ax whose AX nothing reads
+
+The pre-SSE float branch `fcom...; fnstsw ax; test ah, MASK; jcc` is fused
+by the lifter: the branch tests the compare's outcome directly. The status
+word is still built and merged into eax -- the condition codes from the
+compare, the stack top, the merge into AX -- because something after the
+branch might read AX. Almost nothing does: the next thing to touch AX is
+usually the next compare's `fnstsw ax` or a load of eax, and the compiler
+cannot see that the sixteen bits die across a branch and a merge. In a
+float-heavy function the status words were an eighth of its time.
+
+--status-dead (with --live-out) follows each `fnstsw ax` statement forward
+over the body's control flow by byte (AL and AH: each dies when written; a
+merge into eax reads only what it keeps), and through the temporaries a
+test computes from AH (a test whose flags nothing reads reads nothing). A
+direct call reads eax when the callee may read it first and writes it when
+the callee writes it on every path (livein.py); any other call reads it; a
+return reads it when a caller may read eax after the call (live_out). When
+no path reads AX before writing both bytes, the statement is dropped
+(status_word.py). The compare's condition codes then go nowhere, and with
+--live-out they are not written back either: the branch compiles to one
+compare of the operands.
+---
+ tools/recomp/__main__.py      |    4 ++++
+ tools/recomp/status_word.py   |  252 ++++++++++++++++++++++++++++++++++++++++
+ tools/recomp/test_live_out.py |  148 ++++++++++++++++++++++++++++++++++++++++
+ tools/recomp/translator.py    |   17 ++++++++++++++++-
+ 4 files changed, 420 insertions(+), 1 deletions(-)
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -379,6 +379,9 @@
+                         help="With --reg-args: a function does not take as arguments the registers it "
+                              "(with all it calls) writes on every path before reading them; esp and eax "
+                              "always")
++    parser.add_argument("--status-dead", action="store_true",
++                        help="With --live-out: an `fnstsw ax` whose AX nothing reads (every path writes it "
++                             "first, or returns to callers that do not read eax) is dropped (status_word.py)")
+     parser.add_argument("--ret-unread", action="store_true",
+                         help="With --stack-locals: a direct call to a function that neither reads "
+                              "nor writes its return address, nor does anything it calls, moves "
+@@ -483,6 +486,7 @@
+     translator.translator.reg_args = args.reg_args
+     translator.translator.live_out = args.live_out
+     translator.translator.rc_livein = args.rc_livein
++    translator.translator.status_dead = args.status_dead
+     translator.translator.mem_disp = args.mem_disp
+     translator.translator.stack_disp = args.stack_disp
+ 
+diff --git a/tools/recomp/status_word.py b/tools/recomp/status_word.py
+new file mode 100644
+--- /dev/null
++++ b/tools/recomp/status_word.py
+@@ -0,0 +1,252 @@
++"""
++The x87 status word stored by `fnstsw ax` where nothing reads it.
++
++The pre-SSE float branch is `fcom...; fnstsw ax; test ah, MASK; jcc`: the
++compare, the status word into AX, a test of AH and a branch on the test's
++flags. The lifter fuses the three (lifter._fpu_status_test_condition): the
++branch tests the compare's outcome, g_fp_cmp, directly; but the status word
++is still built and merged into eax -- the condition codes from the compare
++(RECOMP_FCMP_CC), the stack top, the merge into the low half -- because
++something after the branch might read AX. Almost always nothing does: the
++next thing to touch AX is the next compare's `fnstsw ax`, or a load of eax,
++and the compiler cannot see that the sixteen bits are dead across a branch
++and a merge, nor that the compare's condition codes go only to the status
++word.
++
++This pass, run on the C text translate_function produces, follows each
++`fnstsw ax` statement forward over the body's control flow, by byte (AL and
++AH: each is dead once written, a merge into eax reads only what it keeps),
++and through the flag temporaries a test computes from AH (a test whose flags
++nothing reads reads nothing). When every path writes both bytes before
++reading either, or leaves the function where its callers read nothing of
++eax (livein.live_out), the statement is dropped. A direct call reads eax when
++the callee may read it first and writes it when the callee writes it on
++every path (livein.py); anything else that may run other code reads it.
++
++The compare's condition codes (g_fp_cc) are then read by nothing either, and
++with --live-out not written back to memory: the compiler drops them and the
++branch is one compare of the operands.
++"""
++
++import re
++
++from .x87_locals import _NotLocal, _items, _nodes, _function_bounds, _protect, _GOTO, _CALLISH
++from .touched import _PURE, _PURE_PREFIX
++
++_STATUS = re.compile(r"(?:g_)?eax\s*=\s*\(\s*(?:g_)?eax\s*&\s*0xFFFF0000u\s*\)\s*\|\s*\(uint32_t\)\(uint16_t\)"
++                     r"\(\(\(g_fp_top & 7u\) << 11\) \| g_fp_cc\)")
++_EAX = re.compile(r"\b(?:g_)?eax\b")
++_PART_READ = re.compile(r"\b(LO8|HI8|LO16)\(\s*(?:g_)?eax\s*\)")
++_SET = re.compile(r"(SET_LO8|SET_HI8|SET_LO16)\(\s*(?:g_)?eax\s*,(.*)\)", re.S)
++_POP = re.compile(r"POP32\(\s*(?:g_)?esp\s*,\s*(?:g_)?eax\s*\)")
++_PLAIN = re.compile(r"(?:g_)?eax\s*=(?!=)(.*)", re.S)
++_LOCAL = re.compile(r"(_[A-Za-z]\w*)\s*=(?!=)(.*)", re.S)
++_IDENT = re.compile(r"\b_[A-Za-z]\w*\b")
++_IF_GOTO = re.compile(r"if\s*\((.*)\)\s*goto\s+(\w+)", re.S)
++_ABI_CALL = re.compile(r"\bRECOMP_ABI_CALL\(\s*0x[0-9A-Fa-f]+u?\s*,\s*(\w+)\s*\)")
++_MEM_FORM = re.compile(r"(S?MEM(8|16|32|64|F|D)|MEM[FD]_SET)_(D|SP)")
++_AL, _AH = 1, 2
++_KILL = {"SET_LO8": _AL, "SET_HI8": _AH, "SET_LO16": _AL | _AH}
++_PART = {"LO8": _AL, "HI8": _AH, "LO16": _AL | _AH}
++
++
++class _Live(Exception):
++    pass
++
++
++def _reads(text):
++    """The bytes of AX an expression reads."""
++    r = 0
++    for m in _PART_READ.finditer(text):
++        r |= _PART[m.group(1)]
++    if len(_EAX.findall(text)) > len(_PART_READ.findall(text)):
++        r = _AL | _AH
++    return r
++
++
++def _calls(text, names):
++    known, other = [], False
++    for m in _ABI_CALL.finditer(text):
++        known.append(m.group(1))
++    for m in _CALLISH.finditer(text):
++        name = m.group(1)
++        if name == "RECOMP_ABI_CALL" or name in _PURE or name.startswith(_PURE_PREFIX) or _MEM_FORM.fullmatch(name):
++            continue
++        if name in ("if", "for", "while", "switch", "return", "sizeof"):
++            continue
++        if name in names:
++            known.append(name)
++        else:
++            other = True
++    return known, other
++
++
++def _steps(lines, names):
++    """The body as steps: ("label", L), ("stmt", text, line), ("br", L, cond or
++    None), ("exit",), ("opaque", text, gotos)."""
++    bounds = _function_bounds(lines)
++    if bounds is None:
++        return None
++    lo, hi = bounds
++    try:
++        nodes = _nodes(lines, lo, hi)
++    except _NotLocal:
++        return None
++    out = []
++
++    def stmt(t, line):
++        t = t.strip()
++        if not t or t == "(void)0":
++            return
++        m = re.fullmatch(r"goto\s+(\w+)", t)
++        if m:
++            out.append(("br", m.group(1), None))
++            return
++        if t == "return":
++            out.append(("exit",))
++            return
++        m = _IF_GOTO.fullmatch(t)
++        if m and not any(_calls(m.group(1), names)):
++            out.append(("br", m.group(2), m.group(1)))
++            return
++        if re.match(r"(if|for|while|do|switch|else|case|default)\b", t) or re.search(r"\b(goto|return)\b", t):
++            out.append(("opaque", t, tuple(_GOTO.findall(t))))
++            return
++        out.append(("stmt", t, line))
++
++    def block(code, line):
++        for item in _items(code):
++            if item[0] == "stmt":
++                stmt(item[1], line)
++            elif item[0] == "block" and item[1] == "":
++                block(item[2], line)
++            else:
++                text = item[1] + " { " + item[2] + " }" if item[0] == "block" else item[1]
++                out.append(("opaque", text, tuple(_GOTO.findall(text))))
++
++    for n in nodes:
++        if n.kind == "label":
++            out.append(("label", n.label))
++        elif n.kind == "pp":
++            continue
++        elif n.kind == "region":
++            out.append(("opaque", n.code, tuple(n.gotos)))
++        else:
++            block(_protect(lines[n.first])[0], n.first)
++    labels = {s[1]: i for i, s in enumerate(out) if s[0] == "label"}
++    for s in out:
++        if (s[0] == "br" and s[1] not in labels) or (s[0] == "opaque" and any(g not in labels for g in s[2])):
++            return None
++    return out, labels
++
++
++def _dead_after(steps, labels, start, names, eax_reads, eax_writes, eax_out):
++    """Whether AX as `fnstsw ax` left it at steps[start] is read by nothing."""
++    seen = set()
++    work = [(start + 1, _AL | _AH, frozenset())]
++    while work:
++        i, ax, taint = work.pop()
++        while True:
++            if not ax and not taint:
++                break
++            key = (i, ax, taint)
++            if key in seen:
++                break
++            seen.add(key)
++            if i >= len(steps):
++                if ax and eax_out:
++                    raise _Live()
++                break
++            s = steps[i]
++            k = s[0]
++            if k == "label":
++                i += 1
++                continue
++            if k == "exit":
++                if ax and eax_out:
++                    raise _Live()
++                break
++            if k == "br":
++                if s[2] is not None and ((_reads(s[2]) & ax) or set(_IDENT.findall(s[2])) & taint):
++                    raise _Live()
++                if s[2] is not None:
++                    work.append((i + 1, ax, taint))
++                i = labels[s[1]]
++                continue
++            if k == "opaque":
++                known, other = _calls(s[1], names)
++                if (ax and (_EAX.search(s[1]) or known or other or re.search(r"\breturn\b", s[1]))) \
++                        or set(_IDENT.findall(s[1])) & taint:
++                    raise _Live()
++                for g in s[2]:
++                    work.append((labels[g], ax, taint))
++                i += 1
++                continue
++            t = s[1]
++            idents = set(_IDENT.findall(t))
++            known, other = _calls(t, names)
++            if _STATUS.fullmatch(t):
++                ax = 0
++            elif _SET.fullmatch(t):
++                m = _SET.fullmatch(t)
++                if (_reads(m.group(2)) & ax) or idents & taint:
++                    raise _Live()
++                ax &= ~_KILL[m.group(1)]
++            elif _POP.fullmatch(t):
++                ax = 0
++            else:
++                lm = _LOCAL.fullmatch(t)
++                pm = _PLAIN.fullmatch(t)
++                rhs = lm.group(2) if lm else pm.group(1) if pm else t
++                rd = (_reads(rhs) & ax) or (set(_IDENT.findall(rhs)) & taint)
++                if lm and not known and not other:
++                    # a temporary computed from AH (a test's flags): live only if read
++                    taint = (taint | {lm.group(1)}) if rd else (taint - {lm.group(1)})
++                elif rd:
++                    raise _Live()
++                for c in known:
++                    if ax and c in eax_reads:
++                        raise _Live()
++                    if c in eax_writes:
++                        ax = 0
++                if other and ax:
++                    raise _Live()
++                if pm and not lm:
++                    ax = 0
++            i += 1
++    return True
++
++
++def drop_dead_status(lines, names, eax_reads, eax_writes, eax_out):
++    """lines: one function as translate_function emits it. names: the
++    generated functions; eax_reads / eax_writes: those that may read eax first
++    / write it on every path (with all they call); eax_out: whether a caller
++    may read eax after this function returns. Returns (lines, how many
++    `fnstsw ax` were dropped)."""
++    text = "\n".join(lines)
++    if "fnstsw ax" not in text:
++        return lines, 0
++    s = _steps(lines, names)
++    if s is None:
++        return lines, 0
++    steps, labels = s
++    drop = set()
++    for i, st in enumerate(steps):
++        if st[0] == "stmt" and _STATUS.fullmatch(st[1]) and len(_STATUS.findall(lines[st[2]])) == 1:
++            try:
++                _dead_after(steps, labels, i, names, eax_reads, eax_writes, eax_out)
++            except _Live:
++                continue
++            drop.add(st[2])
++    if not drop:
++        return lines, 0
++    out = list(lines)
++    n = 0
++    for li in sorted(drop):
++        code, restore = _protect(out[li])
++        new, k = re.subn(_STATUS.pattern + r"\s*;", "(void)0; /* status_dead: the status word is read by nothing */",
++                         code, count=1)
++        if k:
++            out[li] = restore(new)
++            n += 1
++    return out, n
+diff --git a/tools/recomp/test_live_out.py b/tools/recomp/test_live_out.py
+new file mode 100644
+--- /dev/null
++++ b/tools/recomp/test_live_out.py
+@@ -0,0 +1,148 @@
++"""
++--live-out: a register kept in a local goes back to memory only where
++something may still read it there (livein.live_out, x87_locals), and
++--status-dead: an `fnstsw ax` whose AX nothing reads is dropped
++(status_word.py).
++
++These checks lift small x86 functions (test_preserve's harness), finish them
++as the pipeline does, look at the text, and compile and run each case with
++and without the options (test_stack_locals' harness): guest memory and every
++register a caller may read after the entry returns (all but ecx) must agree.
++"""
++
++import os
++import re
++import shutil
++import sys
++import tempfile
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import livein  # noqa: E402
++from tools.recomp.test_preserve import _lift  # noqa: E402
++from tools.recomp.test_stack_locals import _compile_run  # noqa: E402
++from tools.recomp.test_reg_args import RC_HARNESS, CASES as RC_CASES, CALLER  # noqa: E402
++
++
++def _h(s):
++    return bytes.fromhex(s.replace(" ", ""))
++
++
++def _call(i):
++    return ("call", i)
++
++
++RET, RET_4 = _h("C3"), _h("C20400")
++MOV_EAX_7, MOV_EAX_9, MOV_ECX_9 = _h("B807000000"), _h("B809000000"), _h("B909000000")
++ST_EAX, ST_ECX = _h("A300200000"), _h("890D0C200000")       # mov [0x2000], eax / mov [0x200C], ecx
++LD_XMM1 = _h("F30F100D10200000")                           # movss xmm1, [0x2010]
++LD_XMM0 = _h("F30F100514200000")                           # movss xmm0, [0x2014]
++ADD_XMM0_XMM1 = _h("F30F58C1")                             # addss xmm0, xmm1
++ST_XMM0 = _h("F30F110518200000")                           # movss [0x2018], xmm0
++FLD, FCOMP = _h("D90510200000"), _h("D81D14200000")        # fld dword [0x2010]; fcomp dword [0x2014]
++FNSTSW, TEST_AH_5 = _h("DFE0"), _h("F6C405")
++
++
++def _jp(n):
++    return bytes([0x7A, n])
++
++
++def _finish(funcs, on):
++    t, pend, names = _lift(funcs)
++    t.callee_regs = t.x87_balanced = t.callee_livein = t.reg_args = True
++    t.live_out = t.status_dead = t.rc_livein = on
++    t.analyse_pending({names[i]: p.lines for i, p in pend.items()})
++    out = {names[i]: t.finish_function(p.lines, p.has_fpu) for i, p in pend.items()}
++    return t, pend, names, out
++
++
++# a float leaf: ecx, xmm0 and xmm1 written, xmm0's value stored
++LEAF = [MOV_ECX_9, LD_XMM0, LD_XMM1, ADD_XMM0_XMM1, ST_XMM0, MOV_EAX_7, RET]
++
++
++def test_a_return_writes_back_what_a_caller_may_read():
++    t, _, names, out = _finish([[_call(1), ST_EAX, RET], LEAF], True)
++    leaf = out[names[1]]
++    ret = leaf[leaf.index("return RECOMP_RC_PACK(_r_eax"):]
++    # ecx and xmm1 are a callee's scratch, and this caller reads neither after the call
++    body = leaf[:leaf.index("return RECOMP_RC_PACK(_r_eax")]
++    last = body[body.rindex("\n", 0, len(body) - 1):]
++    assert "g_ecx = _r_ecx" not in last and "g_xmm1 = _r_xmm1" not in last, leaf
++    assert "g_xmm0 = _r_xmm0" in leaf, leaf  # xmm0: an __m128 value
++    assert ret
++    assert t.live.out[names[1]] & livein.WIDE.bit["ecx"] == 0
++
++
++def test_a_caller_that_reads_after_the_call_is_given_it():
++    t, _, names, out = _finish([[_call(1), ST_ECX, RET], LEAF], True)
++    assert t.live.out[names[1]] & livein.WIDE.bit["ecx"]
++    assert "g_ecx = _r_ecx" in out[names[1]], out[names[1]]
++
++
++STATUS_DEAD = [FLD, FCOMP, FNSTSW, TEST_AH_5, _jp(6), MOV_EAX_7, RET, MOV_EAX_9, RET]
++STATUS_READ = [FLD, FCOMP, FNSTSW, TEST_AH_5, _jp(5), ST_EAX, MOV_EAX_9, RET]
++
++
++def test_a_status_word_nothing_reads_is_dropped():
++    t, _, names, out = _finish([[_call(1), ST_EAX, RET], STATUS_DEAD], True)
++    assert "status_dead" in out[names[1]] and "fnstsw ax <- fpu status" in out[names[1]], out[names[1]]
++    assert t.status_dead_count == 1
++    _, _, names, out = _finish([[_call(1), ST_EAX, RET], STATUS_READ], True)
++    assert "status_dead" not in out[names[1]], out[names[1]]
++
++
++# what the x87 and SSE cases need beyond test_stack_locals' harness
++EXTRA = r"""
++typedef union { float f[4]; uint32_t u[4]; } RecompXmm;
++static RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3, g_xmm4, g_xmm5, g_xmm6, g_xmm7;
++#define xmm0 g_xmm0
++#define xmm1 g_xmm1
++static inline RecompXmm XMM_SCALAR(float f) { RecompXmm x = { { f, 0, 0, 0 } }; return x; }
++#define HI8(r) ((uint8_t)(((r) >> 8) & 0xFF))
++#define RECOMP_FCMP(a, b) (((a) != (a) || (b) != (b)) ? 2 : (a) < (b) ? -1 : (a) > (b) ? 1 : 0)
++#define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
++#define RECOMP_FP_PC_CW(cw, v) (v)
++"""
++
++
++def _regs_but_ecx(text):
++    """The harness's output without ecx (each run's registers, then memory's hash)."""
++    out = []
++    for line in text.splitlines():
++        regs = line.split()
++        out.append(" ".join(regs[:1] + regs[2:]) if len(regs) == 7 else line)
++    return "\n".join(out)
++
++
++CASES = RC_CASES + [
++    [[_call(1), ST_EAX, RET], LEAF],
++    [[_call(1), ST_ECX, RET], LEAF],
++    [[_call(1), ST_EAX, RET], STATUS_DEAD],
++    [[_call(1), ST_EAX, RET], STATUS_READ],
++    [[_call(1), _call(2), ST_EAX, RET], STATUS_DEAD, LEAF],
++]
++
++
++@pytest.mark.parametrize("funcs", CASES)
++def test_live_out_computes_what_the_memory_model_computes(funcs):
++    if not (shutil.which("gcc") or shutil.which("clang")):
++        pytest.skip("C compiler unavailable")
++    if funcs[0] is CALLER:
++        funcs = [[_call(1), RET]] + [[_call(p[1] + 1) if isinstance(p, tuple) else p for p in f] for f in funcs]
++    t0, pend, names, off = _finish(funcs, False)
++    t1, _, _, on = _finish(funcs, True)
++    protos = "".join("void %s(void);\n" % n for n in names)
++    plain = protos + "\n".join("\n".join(p.lines) for p in pend.values())
++    with tempfile.TemporaryDirectory() as tmp:
++        a = _compile_run(RC_HARNESS + EXTRA + plain, names[0], tmp, "plain")
++        b = _compile_run(RC_HARNESS + EXTRA + protos + "\n".join(t0.reg_args_declarations()) + "\n"
++                         + "\n".join(off[n] for n in names), names[0], tmp, "off")
++        c = _compile_run(RC_HARNESS + EXTRA + protos + "\n".join(t1.reg_args_declarations()) + "\n"
++                         + "\n".join(on[n] for n in names), names[0], tmp, "on")
++    assert _regs_but_ecx(a) == _regs_but_ecx(b) == _regs_but_ecx(c), (a, b, c)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-q"]))
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -38,6 +38,7 @@
+ from . import preserve
+ from . import touched
+ from . import livein
++from .status_word import drop_dead_status
+ 
+ 
+ # Float compares snapshot at the compare as well, and their conditions read
+@@ -497,7 +498,7 @@
+ # summary.json follow. The fixpoints over the summaries stay serial.
+ _FINISH_COUNTERS = ("stack_slots", "stack_accesses", "kept_sites",
+                     "rodata_const_count", "ret_unread_sites", "mem_disp_count",
+-                    "reg_args_bodies", "reg_args_sites")
++                    "reg_args_bodies", "reg_args_sites", "status_dead_count")
+ _FINISH_TALLIES = ("stack_stats", "x87_stats")
+ 
+ # --reg-args: a generated function's signature, and the calls of one by name
+@@ -637,6 +638,11 @@
+         # with reg_args: a function does not take as arguments the registers
+         # it writes on every path before reading them (--rc-livein)
+         self.rc_livein = False
++        # with live_out: an `fnstsw ax` whose AX nothing reads is dropped
++        # (--status-dead, status_word.py)
++        self.status_dead = False
++        self.status_dead_count = 0
++        self.eax_first = self.eax_every = frozenset()
+         self.reg_args_bodies = 0
+         self.reg_args_sites = 0
+         self.rodata_const_count = 0
+@@ -3834,6 +3840,9 @@
+             self.callee_unread = livein.unread(pending, map, reads)
+         if self.live_out and self.callee_regs and self.reg_locals:
+             self.live = livein.live_out(pending, map)
++            bit = livein.WIDE.bit["eax"]
++            self.eax_first = frozenset(n for n, m in self.live.li.items() if m & bit)
++            self.eax_every = frozenset(n for n, m in self.live.mw.items() if m & bit)
+         if self.reg_args and self.callee_regs and self.reg_locals:
+             # every body of one function (its own signature once): each gets
+             # the second entry, whether or not its registers go into locals
+@@ -3874,6 +3883,10 @@
+             m = next((m for m in map(_SIGNATURE.fullmatch, lines) if m), None)
+             if m is not None and m.group(1) in self.live.out:
+                 live = (self.live, m.group(1))
++                if self.status_dead:
++                    lines, n = drop_dead_status(lines, self.live.names, self.eax_first, self.eax_every,
++                                                bool(self.live.out[m.group(1)] & livein.WIDE.bit["eax"]))
++                    self.status_dead_count += n
+         if self.stack_locals:
+             out, why, n_slots, n_acc = localise_stack(lines, self.summaries, self.kept, self.ret_deltas,
+                                                       windows=self.arg_windows, carry=self.stack_deltas,
+@@ -4483,6 +4496,8 @@
+             stats["live_out"] = {"functions": len(lo),
+                                  **{g: sum(1 for m in lo.values() if not m & livein.WIDE.bit[g[2:]])
+                                     for g in sorted(livein.LIVE_GLOBALS)}}
++        if getattr(self.translator, "status_dead", False):
++            stats["status_dead"] = self.translator.status_dead_count
+         if getattr(self.translator, "rc_names", None):
+             stats["reg_args"] = {"functions": len(self.translator.rc_names),
+                                  "bodies": self.translator.reg_args_bodies,
+-- 
+2.43.0
+

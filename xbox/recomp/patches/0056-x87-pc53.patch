@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 05 Nov 2026 09:24:26 -0500
+Subject: [PATCH] recomp: --x87-pc53 computes every x87 operation without the PC=24 test, for a title that never selects single precision
+
+The lifter keeps the x87 registers as doubles and rounds the result of
+each fadd, fsub, fmul, fdiv and fsqrt to the precision the control word's
+PC field selects: RECOMP_FP_PC(x) tests the control word and, for PC=24,
+rounds the double to float. At PC=53 and PC=64 it is the double itself.
+Many titles never select single precision: an Xbox title's threads start
+at PC=53 (the kernel's 0x027F), and an MSVC title's only fldcw are the C
+runtime's, which change the rounding control around a conversion and put
+the word back. For such a title the test is the same answer at every
+operation, and in a function whose x87 state is in locals it also keeps
+the control word loaded and passed around for nothing else.
+
+--x87-pc53 writes every RECOMP_FP_PC(x) as (x), the same result bit for
+bit at those precisions, before the whole-program analyses read the
+bodies (so a function that only rounded no longer counts as reading the
+control word for a caller's sake), and wraps each fldcw's value in
+RECOMP_FLDCW(v): the identity by default, where a runtime can check the
+assumption (a PC field of 0) or count the values a title loads. It is a
+claim about the title, so it is an option, checked by running the title
+with such a check (--x87-relaxed is the narrower option that needs no
+claim). With it, --x87-relaxed has nothing left to drop.
+---
+ templates/runtime/recomp_types.h |    7 +++++++
+ tools/recomp/__main__.py         |    6 ++++++
+ tools/recomp/test_x87_relaxed.py |   15 +++++++++++++++
+ tools/recomp/touched.py          |    1 +
+ tools/recomp/translator.py       |   22 ++++++++++++++++++++--
+ tools/recomp/x87_locals.py       |    4 ++--
+ tools/recomp/x87_relaxed.py      |   22 +++++++++++++++++++++-
+ 7 files changed, 72 insertions(+), 5 deletions(-)
+
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -320,6 +320,13 @@
+  * state the lifter keeps in locals (--x87-locals) passes its local copy. */
+ #define RECOMP_FP_PC_CW(cw, x) (((cw) & 0x300u) ? (double)(x) : recomp_fp_round24(x))
+ #define RECOMP_FP_PC(x) RECOMP_FP_PC_CW(g_fp_control_word, x)
++/* RECOMP_FLDCW(v) is the value an fldcw loads into the control word, in code lifted with
++ * --x87-pc53: there no operation rounds to the PC field's precision, the title being taken never
++ * to select single precision. A runtime can define it to check that (PC = bits 8-9, 0 for 24
++ * bits) or to count the values. */
++#ifndef RECOMP_FLDCW
++#define RECOMP_FLDCW(v) ((uint16_t)(v))
++#endif
+ /* RECOMP_FDIV(a, b) is a / b with x86's NaN when the division is invalid (0 / 0, inf / inf):
+  * the x87 and SSE give their default NaN, the "real indefinite" -- quiet, sign set: 0xFFC00000
+  * as a float, 0xFFF8000000000000 as a double (Intel SDM vol. 1, 4.8.3.7 and table 4-3; 11.5.2.2
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -394,6 +394,11 @@
+                              "precision rounding after each operation; not bit-exact (x87_relaxed.py)")
+     parser.add_argument("--x87-relaxed-ret", action="store_true",
+                         help="With --x87-relaxed: functions that return one float in st(0) too")
++    parser.add_argument("--x87-pc53", action="store_true",
++                        help="The title never selects single precision (the control word's PC field "
++                             "is 53 or 64 bits wherever it computes): no x87 operation tests the control "
++                             "word or rounds to float, the same results bit for bit; each fldcw's value "
++                             "goes through RECOMP_FLDCW(v), for a runtime to check (x87_relaxed.pc53)")
+     parser.add_argument("--ret-unread", action="store_true",
+                         help="With --stack-locals: a direct call to a function that neither reads "
+                              "nor writes its return address, nor does anything it calls, moves "
+@@ -502,6 +507,7 @@
+     translator.translator.status_dead = args.status_dead
+     translator.translator.x87_relaxed = args.x87_relaxed
+     translator.translator.x87_relaxed_ret = args.x87_relaxed and args.x87_relaxed_ret
++    translator.translator.x87_pc53 = args.x87_pc53
+     translator.translator.mem_disp = args.mem_disp
+     translator.translator.stack_disp = args.stack_disp
+ 
+diff --git a/tools/recomp/test_x87_relaxed.py b/tools/recomp/test_x87_relaxed.py
+--- a/tools/recomp/test_x87_relaxed.py
++++ b/tools/recomp/test_x87_relaxed.py
+@@ -99,3 +99,18 @@
+     assert n == 3 and "RECOMP_FP_PC" not in text
+     assert "fp_top() = (fp_top() * MEMF(0x2004)); /* fmul */" in text
+     assert "fp_top() = (sqrt(fp_top())); /* fsqrt */" in text
++
++
++def test_pc53_text():
++    # --x87-pc53: every function, the double store and the float result too; fldcw through RECOMP_FLDCW
++    body = (["    g_fp_control_word = MEM16(esp + 4); /* fldcw word ptr [esp + 4] */",
++             "    g_fp_control_word = (uint16_t)eax; /* fldcw ax */"]
++            + ["    fp_push(MEMF(0x2000));", "    fp_top() = RECOMP_FP_PC(fp_top() * 3.0);",
++               "    MEMD_SET(0x2040, fp_top()); fp_pop();"] + PUSHER)
++    lines, n = x87_relaxed.pc53(_fn("sub_00005000", body))
++    text = "\n".join(lines)
++    assert n == 2 and "RECOMP_FP_PC" not in text, text
++    assert "    g_fp_control_word = RECOMP_FLDCW(MEM16(esp + 4)); /* fldcw word ptr [esp + 4] */" in lines
++    assert "    g_fp_control_word = RECOMP_FLDCW((uint16_t)eax); /* fldcw ax */" in lines
++    again, n2 = x87_relaxed.pc53(lines)
++    assert again == lines and n2 == 0
+diff --git a/tools/recomp/touched.py b/tools/recomp/touched.py
+--- a/tools/recomp/touched.py
++++ b/tools/recomp/touched.py
+@@ -51,6 +51,7 @@
+     LO8 HI8 LO16 SET_LO8 SET_HI8 SET_LO16 SX8 SX16 ZX8 ZX16 PUSH32 POP32
+     CMP_EQ CMP_NE CMP_L CMP_LE CMP_G CMP_GE CMP_B CMP_BE CMP_A CMP_AE TEST_Z TEST_NZ TEST_S
+     RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_FDIV RECOMP_BACKEDGE
++    RECOMP_FLDCW
+     RECOMP_ATOMIC_CAS32 RECOMP_ATOMIC_ADD32 ROL8 ROL16 ROL32 ROR8 ROR16 ROR32 RC_ROT
+     RECOMP_ABI_CALL
+     memcpy memset memmove fabs fabsf sqrt sqrtf sin cos tan atan atan2 log log2 log10 exp exp2
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -500,7 +500,7 @@
+ _FINISH_COUNTERS = ("stack_slots", "stack_accesses", "kept_sites",
+                     "rodata_const_count", "ret_unread_sites", "mem_disp_count",
+                     "reg_args_bodies", "reg_args_sites", "status_dead_count",
+-                    "x87_relaxed_ops")
++                    "x87_relaxed_ops", "x87_pc53_ops")
+ _FINISH_TALLIES = ("stack_stats", "x87_stats")
+ 
+ # --reg-args: a generated function's signature, and the calls of one by name
+@@ -657,6 +657,11 @@
+         self.x87_relaxed_ret = False
+         self.relaxed_names = frozenset()
+         self.x87_relaxed_ops = 0
++        # every x87 operation without the precision control's rounding, for a
++        # title that never selects PC=24; each fldcw through RECOMP_FLDCW
++        # (--x87-pc53, x87_relaxed.pc53)
++        self.x87_pc53 = False
++        self.x87_pc53_ops = 0
+         self.eax_first = self.eax_every = frozenset()
+         self.reg_args_bodies = 0
+         self.reg_args_sites = 0
+@@ -3826,6 +3831,14 @@
+         summaries, and with the options that need them each callee's esp effect,
+         reach and registers. pending: {name: lines} of every Pending body.
+         map(fn, items) -> [fn(item) ...] runs the per-body readings (jobs_map)."""
++        if self.x87_pc53:
++            # before the analyses, so that none sees a control word read the
++            # precision rounding no longer makes (in place: these lists are the
++            # bodies finish_function gets)
++            for lines in pending.values():
++                new, n = x87_relaxed.pc53(lines)
++                lines[:] = new
++                self.x87_pc53_ops += n
+         summaries = preserve.analyse(pending, map)
+         self.kept = preserve.preserved_by_name(summaries)
+         self.summaries = summaries
+@@ -3849,7 +3862,7 @@
+             if self.x87_balanced:
+                 self.touched = touched.balanced(pending, self.touched)
+         effects = None
+-        if self.x87_relaxed:
++        if self.x87_relaxed and not self.x87_pc53:
+             self.relaxed_names, effects = x87_relaxed.relaxed_functions(pending, ret_too=self.x87_relaxed_ret,
+                                                                         map=map)
+         if self.x87_calls and self.callee_regs and self.x87_balanced:
+@@ -3902,6 +3915,9 @@
+         rc_name, rc = self._reg_args_for(lines)
+         rc_body = False
+         live = None
++        if self.x87_pc53:
++            lines, n = x87_relaxed.pc53(lines)
++            self.x87_pc53_ops += n
+         if self.relaxed_names:
+             m = next((m for m in map(_SIGNATURE.fullmatch, lines) if m), None)
+             if m is not None and m.group(1) in self.relaxed_names:
+@@ -4529,6 +4545,8 @@
+         if getattr(self.translator, "x87_relaxed", False):
+             stats["x87_relaxed"] = {"functions": len(self.translator.relaxed_names),
+                                     "operations": self.translator.x87_relaxed_ops}
++        if getattr(self.translator, "x87_pc53", False):
++            stats["x87_pc53"] = self.translator.x87_pc53_ops
+         if getattr(self.translator, "rc_names", None):
+             stats["reg_args"] = {"functions": len(self.translator.rc_names),
+                                  "bodies": self.translator.reg_args_bodies,
+diff --git a/tools/recomp/x87_locals.py b/tools/recomp/x87_locals.py
+--- a/tools/recomp/x87_locals.py
++++ b/tools/recomp/x87_locals.py
+@@ -87,7 +87,7 @@
+     PUSH32 POP32 XBOX_PTR
+     LO8 HI8 LO16 SET_LO8 SET_HI8 SET_LO16 SX8 SX16 ZX8 ZX16
+     CMP_EQ CMP_NE CMP_L CMP_LE CMP_G CMP_GE CMP_B CMP_BE CMP_A CMP_AE TEST_Z TEST_NZ
+-    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_FDIV
++    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_FDIV RECOMP_FLDCW
+     RECOMP_BACKEDGE RECOMP_ATOMIC_CAS32 RECOMP_ATOMIC_ADD32
+     ROL8 ROL16 ROL32 ROR8 ROR16 ROR32 RC_ROT
+     recomp_fist recomp_frndint recomp_f80_load recomp_f80_store recomp_fscale recomp_fxam recomp_cvt_si32
+@@ -132,7 +132,7 @@
+     MEM8 MEM16 MEM32 MEM64 SMEM8 SMEM16 SMEM32 SMEM64 MEMF MEMD MEMF_SET MEMD_SET XBOX_PTR
+     LO8 HI8 LO16 SX8 SX16 ZX8 ZX16
+     CMP_EQ CMP_NE CMP_L CMP_LE CMP_G CMP_GE CMP_B CMP_BE CMP_A CMP_AE TEST_Z TEST_NZ
+-    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_FDIV
++    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_FDIV RECOMP_FLDCW
+     RECOMP_ATOMIC_CAS32 RECOMP_ATOMIC_ADD32 ROL8 ROL16 ROL32 ROR8 ROR16 ROR32
+ """.split())
+ 
+diff --git a/tools/recomp/x87_relaxed.py b/tools/recomp/x87_relaxed.py
+--- a/tools/recomp/x87_relaxed.py
++++ b/tools/recomp/x87_relaxed.py
+@@ -50,7 +50,7 @@
+ from .x87_locals import _NotLocal, _function_bounds, _nodes, _protect, _rewrite, _LEFTOVER, _CALLISH, _match_paren
+ from .touched import _PURE, _PURE_PREFIX, _strip
+ 
+-__all__ = ["relaxed_functions", "relax", "x87_effect"]
++__all__ = ["relaxed_functions", "relax", "x87_effect", "pc53"]
+ 
+ # What effect_of answers for code the walk cannot see (an indirect call, a
+ # function that is not generated): its effect is taken to be none, where the
+@@ -327,3 +327,23 @@
+             count += 1
+         out.append(line)
+     return out, count
++
++
++_FLDCW = re.compile(r"^(\s*g_fp_control_word = )(.+?);(\s*/\* fldcw .*)$")
++
++
++def pc53(lines):
++    """--x87-pc53: a function's lines for a title that never selects single
++    precision (the control word's PC field is 53 or 64 bits wherever it
++    computes): each RECOMP_FP_PC(x) as (x), as relax() writes it, which is
++    what the macro computes at those precisions (the x87 state is kept in
++    doubles), so the result is the same bit for bit; and each fldcw's value
++    through RECOMP_FLDCW(v), where a runtime can check the assumption (a
++    PC=24 control word) or count the values. Returns (lines, count of
++    operations). Done twice, it changes nothing the second time."""
++    lines, count = relax(lines)
++    out = []
++    for line in lines:
++        m = _FLDCW.match(line) if "fldcw" in line and "RECOMP_FLDCW" not in line else None
++        out.append("%sRECOMP_FLDCW(%s);%s" % m.groups() if m else line)
++    return out, count
+-- 
+2.43.0
+

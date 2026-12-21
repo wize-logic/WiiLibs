@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 5 Nov 2026 23:40:00 -0500
+Subject: [PATCH] lifter: control and debug registers read as 0, writes dropped
+
+`mov eax, cr0` lifted as `eax = cr0;`, which does not compile: the
+register formatters knew the segment registers but not cr0-cr7 or
+dr0-dr7. A title's code never runs those (they fault in user mode), but
+the sweep decodes data as code: Ninja Gaiden Black has bytes after a tail
+jump that read `0f 20 c0` (mov eax, cr0) and its Wii build failed there.
+
+They are now formatted as the segment registers are: a read is the
+constant 0, a write is a comment.
+---
+ tools/recomp/lifter.py | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -180,6 +180,10 @@ def _fmt_reg(name, size=4):
+     if name in ("fs", "gs", "cs", "ds", "es", "ss"):
+         return f"0 /* seg:{name} */"
+
++    # Control and debug registers (only data decoded as code reads them) → 0
++    if name[:2] in ("cr", "dr") and name[2:].isdigit():
++        return f"0 /* {name} */"
++
+     # Map sub-registers to expressions on 32-bit locals
+     SUB_REGS = {
+         "al": "LO8(eax)", "ah": "HI8(eax)", "ax": "LO16(eax)",
+@@ -200,6 +204,10 @@ def _fmt_set_reg(name, value_expr):
+     if name in ("fs", "gs", "cs", "ds", "es", "ss"):
+         return f"/* mov {name}, {value_expr} - segment register */;"
+
++    # Control and debug registers → no-op
++    if name[:2] in ("cr", "dr") and name[2:].isdigit():
++        return f"/* mov {name}, {value_expr} - control register */;"
++
+     SET_MAP = {
+         "al": f"SET_LO8(eax, {value_expr})",
+         "ah": f"SET_HI8(eax, {value_expr})",
+--
+2.43.0
+

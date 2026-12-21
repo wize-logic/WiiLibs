@@ -1,0 +1,1012 @@
+{
+ "schema": 1,
+ "comment": [
+  "Policy for following xboxrecomp (xbox/tools/xboxrecomp_sync.py; xbox/recomp/SYNC.md).",
+  "areas: the first matching glob files a changed upstream path under a research area (one brief, one reviewer each).",
+  "rules: the first matching glob says what WiiLibs does with an upstream path:",
+  "  vendored  copied pristine to xbox/recomp/<path>",
+  "  patched   vendored, and a patch in xbox/recomp/patches/ changes it (applied in the build tree)",
+  "  port      WiiLibs has (or plans: status planned) its own code derived from it; listed in wl",
+  "  concept   read for facts and ideas only; nothing copied (licence notes say why for some)",
+  "  ignore    not relevant to WiiLibs",
+  "wl: the WiiLibs files that depend on it (a brief lists them); wl_tests: the ctest names that cover it.",
+  "Globs: * stays within a path component, ** crosses them."
+ ],
+ "upstream": {
+  "name": "xboxrecomp",
+  "url": "https://github.com/sp00nznet/xboxrecomp",
+  "branch": "main",
+  "license": "MIT"
+ },
+ "vendor_dir": "xbox/recomp",
+ "areas": [
+  {
+   "path": "NOTICE",
+   "area": "meta"
+  },
+  {
+   "path": "LICENSE*",
+   "area": "meta"
+  },
+  {
+   "path": "LICENSES/**",
+   "area": "meta"
+  },
+  {
+   "path": "CONTRIBUTORS.md",
+   "area": "meta"
+  },
+  {
+   "path": "CONTRIBUTING.md",
+   "area": "docs"
+  },
+  {
+   "path": "README.md",
+   "area": "docs"
+  },
+  {
+   "path": "docs/**",
+   "area": "docs"
+  },
+  {
+   "path": "src/README.md",
+   "area": "docs"
+  },
+  {
+   "path": "src/**/README.md",
+   "area": "docs"
+  },
+  {
+   "path": "tools/README.md",
+   "area": "docs"
+  },
+  {
+   "path": "tools/conformance/**",
+   "area": "conformance"
+  },
+  {
+   "path": "tools/recomp/**",
+   "area": "lifter"
+  },
+  {
+   "path": "tools/disasm/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/func_id/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/abi_analysis/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/xbe_parser/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/rtti/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/seed_from_log/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/split/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/debug_symbols/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/symbols/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/ghidra_naming/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/ida_naming/**",
+   "area": "analysis"
+  },
+  {
+   "path": "tools/kernel_audit/**",
+   "area": "kernel"
+  },
+  {
+   "path": "tools/**",
+   "area": "tools"
+  },
+  {
+   "path": "templates/runtime/**",
+   "area": "runtime-abi"
+  },
+  {
+   "path": "templates/**",
+   "area": "runtime-abi"
+  },
+  {
+   "path": "include/**",
+   "area": "runtime-abi"
+  },
+  {
+   "path": "src/nv2a/**",
+   "area": "nv2a"
+  },
+  {
+   "path": "src/kernel/nv2a_*",
+   "area": "nv2a"
+  },
+  {
+   "path": "tests/nv2a_*/**",
+   "area": "nv2a"
+  },
+  {
+   "path": "tests/d3d8_*/**",
+   "area": "d3d"
+  },
+  {
+   "path": "src/kernel/xbox_memory_layout.*",
+   "area": "memory"
+  },
+  {
+   "path": "src/kernel/guest_vmem.*",
+   "area": "memory"
+  },
+  {
+   "path": "src/platform/mmio_decode.h",
+   "area": "memory"
+  },
+  {
+   "path": "tests/memory_*/**",
+   "area": "memory"
+  },
+  {
+   "path": "tests/mmio_decode/**",
+   "area": "memory"
+  },
+  {
+   "path": "src/kernel/**",
+   "area": "kernel"
+  },
+  {
+   "path": "src/platform/**",
+   "area": "kernel"
+  },
+  {
+   "path": "tests/kernel_*/**",
+   "area": "kernel"
+  },
+  {
+   "path": "src/d3d/**",
+   "area": "d3d"
+  },
+  {
+   "path": "src/apu/**",
+   "area": "audio"
+  },
+  {
+   "path": "src/audio/**",
+   "area": "audio"
+  },
+  {
+   "path": "tests/apu_*/**",
+   "area": "audio"
+  },
+  {
+   "path": "tests/audio_*/**",
+   "area": "audio"
+  },
+  {
+   "path": "tests/adpcm_*/**",
+   "area": "audio"
+  },
+  {
+   "path": "tests/wma_*/**",
+   "area": "audio"
+  },
+  {
+   "path": "tests/xaudio2/**",
+   "area": "audio"
+  },
+  {
+   "path": "src/input/**",
+   "area": "io"
+  },
+  {
+   "path": "src/usb/**",
+   "area": "io"
+  },
+  {
+   "path": "src/video/**",
+   "area": "io"
+  },
+  {
+   "path": "tests/idex_*/**",
+   "area": "io"
+  },
+  {
+   "path": "tests/fist/**",
+   "area": "runtime-abi"
+  },
+  {
+   "path": "tests/fp_precision/**",
+   "area": "runtime-abi"
+  },
+  {
+   "path": "tests/mmx_*/**",
+   "area": "runtime-abi"
+  },
+  {
+   "path": "tests/**",
+   "area": "tests"
+  },
+  {
+   "path": "CMakeLists.txt",
+   "area": "build"
+  },
+  {
+   "path": "**/CMakeLists.txt",
+   "area": "build"
+  },
+  {
+   "path": "cmake/**",
+   "area": "build"
+  },
+  {
+   "path": "Dockerfile.*",
+   "area": "build"
+  },
+  {
+   "path": "**/.gitignore",
+   "area": "build"
+  },
+  {
+   "path": ".gitattributes",
+   "area": "build"
+  }
+ ],
+ "rules": [
+  {
+   "upstream": "tools/conformance/msvc-wine/**",
+   "kind": "ignore",
+   "notes": "ISC-licensed scripts for MSVC under Wine (Windows, Apple Silicon); WiiLibs records x86 goldens with gcc -m32 instead"
+  },
+  {
+   "upstream": "tools/recomp/lifter.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_conformance",
+    "xbox_recomp_e2e"
+   ],
+   "notes": "patches 0001 (shift mask), 0003 (MEMF_SET), 0004 (reserved names), 0010 (a body holds code outside its range: body_addrs, absorbed switch tables), 0012 (direct targets with no function go through RECOMP_ITAIL), 0016 (the transcendentals keep a static stack depth and clear C2 themselves), 0017 (integer widths and flags of mul, div, sub, add, neg, shifts; cwd), 0026-0029 (fcom/fnstsw/test branches, rep string forms). Upstream v0.14.0 took over the cvt helper, m80, parity SETcc, in/out, sahf/fprem/C2 and MXCSR/fcmov: 0002, 0005, 0007, 0015 and 0018 keep only their conformance cases, 0009 was dropped"
+  },
+  {
+   "upstream": "tools/recomp/translator.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_conformance",
+    "xbox_recomp_e2e"
+   ],
+   "notes": "patches 0006 (--runtime-header), 0008 (RECOMP_BACKEDGE before backward jumps), 0010 (the code a jump reaches outside its function is lifted into it; test_interior_targets.py), 0011 (discover_interior_entries: a called interior address gets a function), 0012 (lifter.entry_starts; stubs dispatch by address), 0013 (--x87-locals: translate_function hands each function that uses the x87 to x87_locals.py, which the patch adds with test_x87_locals.py), 0014 (--reg-locals: the integer registers in locals too, every function; test_reg_locals.py), 0017 (a function with mul or imul declares the flag snapshot), 0047 (--jobs: translate_batch_split lifts and finishes the functions in forked workers and folds their accumulators in function order; test_jobs.py). Upstream changes to decode_function, translate_function, the discover_* passes or the stub writer need these rebased; xbox/tests/recomp/e2e.py (prog_interior.S) runs the shapes against the x86"
+  },
+  {
+   "upstream": "tools/recomp/__main__.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_conformance"
+   ],
+   "notes": "patches 0006 (--runtime-header), 0013 (--x87-locals), 0014 (--reg-locals), 0034 (--rodata-consts), and the later options (0024 ... 0045 --ret-unread, 0047 --jobs)"
+  },
+  {
+   "upstream": "tools/recomp/config.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_e2e"
+   ],
+   "notes": "patch 0034 (Section.read_only from the XBE's flags: not writable, preloaded, not code; read_only_offset for const_load.py's --rodata-consts)"
+  },
+  {
+   "upstream": "tools/recomp/test_lifter_fpu.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0003 updates the expected store text"
+  },
+  {
+   "upstream": "tools/recomp/test_lifter_sse.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0003 updates the expected store text"
+  },
+  {
+   "upstream": "tools/recomp/test_lifter_fpu_reverse.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0016 (the transcendentals' static stack depth) updates the expected text"
+  },
+  {
+   "upstream": "tools/recomp/test_lifter_x87_trig.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0016 (every operand computed, C2 cleared: a static stack depth) updates the expected text and the compiled run's out-of-range checks"
+  },
+  {
+   "upstream": "tools/recomp/test_lifter_back_edge.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0008 (RECOMP_BACKEDGE on every backward jump) updates the default-bare check; an edge --back-edge-yield marks keeps RECOMP_BACK_EDGE alone"
+  },
+  {
+   "upstream": "tools/recomp/test_stub_log.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0012 (a stub dispatches by address, RECOMP_ITAIL) updates the expected stub and the compiled run"
+  },
+  {
+   "upstream": "tools/recomp/test_fpu_branch.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0044 (an invalid division gives x86's NaN: RECOMP_FDIV) updates the expected text"
+  },
+  {
+   "upstream": "tools/recomp/test_lifter_rep_compare_flags.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0029 (a compare that computes CF reads each element once) updates the negative control's pattern"
+  },
+  {
+   "upstream": "tools/recomp/test_rep_movs_mmio.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/"
+   ],
+   "notes": "patch 0029 (1..3 elements are moved as guest accesses) updates the expected access count"
+  },
+  {
+   "upstream": "tools/recomp/**",
+   "kind": "vendored",
+   "wl": [
+    "xbox/tools/xbox_recomp.py"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_conformance"
+   ],
+   "notes": "the lifter: driven by xbox/tools/xbox_recomp.py and wl_add_xbox_title"
+  },
+  {
+   "upstream": "tools/conformance/cases.py",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/",
+    "xbox/tests/recomp/conformance.py"
+   ],
+   "wl_tests": [
+    "xbox_recomp_conformance"
+   ],
+   "notes": "patches 0001, 0002 (cvt(t)ss2si/sd2si edges), 0005 (m80), 0007 (parity after fcomi/ucomiss), 0015 (the status word through fnstsw/sahf), 0016-0018 (fcmov, stmxcsr) and 0020 add cases; xbox/tests/recomp/conformance.py replays every case on ppc-be"
+  },
+  {
+   "upstream": "tools/conformance/**",
+   "kind": "vendored",
+   "wl": [
+    "xbox/tests/recomp/conformance.py"
+   ],
+   "wl_tests": [
+    "xbox_recomp_conformance"
+   ],
+   "notes": "cases.py/harness.py/__main__ helpers are imported by the ppc-be net; corpus/xbe phases need MSVC and are not run"
+  },
+  {
+   "upstream": "templates/runtime/recomp_types.h",
+   "kind": "patched",
+   "wl": [
+    "xbox/recomp/patches/",
+    "xbox/runtime/recomp/recomp_types.h",
+    "xbox/runtime/recomp/gen_recomp_types.py",
+    "xbox/runtime/recomp/README.md"
+   ],
+   "wl_tests": [
+    "xbox_recomp_header",
+    "xbox_recomp_conformance"
+   ],
+   "notes": "the generated-code ABI (patch 0008 adds the RECOMP_BACKEDGE default, which WiiLibs' header makes xbox/runtime's safe point; upstream's in/out call xbox_PortIn/xbox_PortOut, which the header maps to xbox/runtime's ports; 0013 adds RECOMP_FP_PC_CW, the precision rounding with the control word as an argument). WiiLibs' big-endian header is generated from the patched template by xbox/runtime/recomp/gen_recomp_types.py; the xbox_recomp_header test fails until it is regenerated"
+  },
+  {
+   "upstream": "templates/runtime/**",
+   "kind": "port",
+   "wl": [
+    "xbox/runtime/mem.c",
+    "xbox/runtime/mem_wii.c",
+    "xbox/runtime/mem_posix.c",
+    "xbox/runtime/xbe.c"
+   ],
+   "status": "done",
+   "notes": "Windows-only templates (CreateFileMapping, VirtualAlloc, kernel stubs); the facts go to B's runtime"
+  },
+  {
+   "upstream": "templates/new-game/src/main.c",
+   "kind": "vendored",
+   "wl": [
+    "xbox/runtime/boot.c",
+    "xbox/runtime/boot_main.c"
+   ],
+   "status": "done",
+   "notes": "vendored only because two upstream tests read it (the register globals contract)"
+  },
+  {
+   "upstream": "templates/new-game/**",
+   "kind": "concept",
+   "wl": [
+    "cmake/WiiLibs.cmake (wl_add_xbox_title)"
+   ],
+   "notes": "the per-title project skeleton; recomp_manual.c is the title-override pattern"
+  },
+  {
+   "upstream": "tools/xbe_parser/**",
+   "kind": "vendored",
+   "wl": [
+    "xbox/tools/xbox_recomp.py"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_synthetic_title"
+   ]
+  },
+  {
+   "upstream": "tools/disasm/**",
+   "kind": "patched",
+   "wl": [
+    "xbox/tools/xbox_recomp.py",
+    "xbox/recomp/patches/"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_synthetic_title"
+   ],
+   "notes": "patch 0019 (BINKDATA is data, loader.py and config.py; upstream v0.14.0's gap-bounded callback probe replaced the patch's own), 0048 (--jobs: probes_as_callback_body split into a verdict found in forked workers and the tail targets applied after it; _pass_data_ptr_targets holds the verdicts; test_jobs.py), 0060 (engine._decode_run: capstone decodes a window at a time, not to the end of the buffer, in the sweep, decode_at, the probes and the callback probe's Disassembler through _WindowedCs; decode_at edits the sorted addresses in place; get_section_data kept per section; test_decode_run.py). Upstream changes to the section lists need 0019 rebased, changes to probes_as_callback_body or the data-table pass 0048, changes to the decoding loops 0060"
+  },
+  {
+   "upstream": "tools/func_id/**",
+   "kind": "vendored",
+   "wl": [
+    "xbox/tools/xbox_recomp.py"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_synthetic_title"
+   ]
+  },
+  {
+   "upstream": "tools/abi_analysis/**",
+   "kind": "vendored",
+   "wl": [
+    "xbox/tools/xbox_recomp.py"
+   ],
+   "wl_tests": [
+    "xboxrecomp_pytest",
+    "xbox_recomp_synthetic_title"
+   ]
+  },
+  {
+   "upstream": "tools/kernel_audit/**",
+   "kind": "vendored",
+   "wl": [
+    "xbox/kernel/exports.inc",
+    "xbox/kernel/kernel.c"
+   ],
+   "status": "done",
+   "notes": "coverage.py and test_bridge_ordinals.py read upstream's src/kernel/kernel_bridge.c, which is not vendored: that test is deselected"
+  },
+  {
+   "upstream": "tools/xiso/**",
+   "kind": "vendored"
+  },
+  {
+   "upstream": "tools/debug_symbols/**",
+   "kind": "vendored"
+  },
+  {
+   "upstream": "tools/seed_from_log/**",
+   "kind": "vendored",
+   "notes": "the runtime must print the lines it parses ([ICALL] Failed to resolve VA ...)"
+  },
+  {
+   "upstream": "tools/ghidra_naming/merge_names.py",
+   "kind": "vendored",
+   "notes": "vendored because tools/recomp/test_reserved_idents.py imports it"
+  },
+  {
+   "upstream": "tools/ghidra_naming/test_merge_names.py",
+   "kind": "vendored"
+  },
+  {
+   "upstream": "tools/ghidra_naming/**",
+   "kind": "concept",
+   "notes": "needs Ghidra; WiiLibs has a ghidra-mcp server for naming"
+  },
+  {
+   "upstream": "tools/__init__.py",
+   "kind": "vendored"
+  },
+  {
+   "upstream": "tools/README.md",
+   "kind": "concept",
+   "notes": "pipeline overview"
+  },
+  {
+   "upstream": "tools/rtti/**",
+   "kind": "concept",
+   "notes": "not needed by the pipeline WiiLibs runs; vendor it (kind vendored) when a title needs it"
+  },
+  {
+   "upstream": "tools/split/**",
+   "kind": "concept",
+   "notes": "not needed by the pipeline WiiLibs runs; vendor it (kind vendored) when a title needs it"
+  },
+  {
+   "upstream": "tools/symbols/**",
+   "kind": "concept",
+   "notes": "not needed by the pipeline WiiLibs runs; vendor it (kind vendored) when a title needs it"
+  },
+  {
+   "upstream": "tools/ida_naming/**",
+   "kind": "concept",
+   "notes": "not needed by the pipeline WiiLibs runs; vendor it (kind vendored) when a title needs it"
+  },
+  {
+   "upstream": "tools/xmv/**",
+   "kind": "concept",
+   "notes": "not needed by the pipeline WiiLibs runs; vendor it (kind vendored) when a title needs it"
+  },
+  {
+   "upstream": "tools/fusion/**",
+   "kind": "concept",
+   "notes": "white-room reading of Microsoft's recompiler; needs pefile/numpy"
+  },
+  {
+   "upstream": "tools/stackwalk.py",
+   "kind": "concept",
+   "wl": [
+    "xbox/runtime/crash.c"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "tools/doctor.py",
+   "kind": "concept"
+  },
+  {
+   "upstream": "tools/test_doctor.py",
+   "kind": "concept"
+  },
+  {
+   "upstream": "tools/validate_ordinals.py",
+   "kind": "concept",
+   "wl": [
+    "xbox/kernel/exports.inc"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "tools/symbolize.py",
+   "kind": "ignore",
+   "notes": "MSVC x64 map files"
+  },
+  {
+   "upstream": "tools/sdk_validate.py",
+   "kind": "ignore",
+   "notes": "needs the Microsoft XDK"
+  },
+  {
+   "upstream": "tools/macos/**",
+   "kind": "ignore"
+  },
+  {
+   "upstream": "tools/linux/**",
+   "kind": "ignore"
+  },
+  {
+   "upstream": "src/kernel/nv2a_combiner.*",
+   "kind": "port",
+   "wl": [
+    "xbox/gpu/psh.c",
+    "xbox/gpu/psh.h"
+   ],
+   "wl_tests": [
+    "test_xbox_psh"
+   ],
+   "notes": "register combiners -> TEV; the file cites xemu's generator as a behaviour reference"
+  },
+  {
+   "upstream": "src/kernel/nv2a_vsh_interp.*",
+   "kind": "port",
+   "wl": [
+    "xbox/gpu/vsh.c",
+    "xbox/gpu/vsh.h"
+   ],
+   "wl_tests": [
+    "test_xbox_vsh"
+   ]
+  },
+  {
+   "upstream": "src/kernel/nv2a_pb_*",
+   "kind": "concept",
+   "wl": [
+    "xbox/gpu/nv2a.c",
+    "xbox/gpu/nv2a_kelvin.c",
+    "xbox/gpu/nv2a_regs.h"
+   ],
+   "status": "done",
+   "notes": "push-buffer executor; cites xemu pgraph: facts only"
+  },
+  {
+   "upstream": "src/kernel/xbox_memory_layout.*",
+   "kind": "concept",
+   "wl": [
+    "xbox/runtime/mem.c",
+    "xbox/runtime/devices.c",
+    "xbox/runtime/xbe.c"
+   ],
+   "status": "done",
+   "notes": "memory map, code bounds, per-title hardware-poke workarounds (cachebeta addresses)"
+  },
+  {
+   "upstream": "src/kernel/guest_vmem.*",
+   "kind": "concept",
+   "wl": [
+    "xbox/runtime/mem.c"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "src/kernel/kernel_thunks.c",
+   "kind": "concept",
+   "wl": [
+    "xbox/runtime/thunk.c",
+    "xbox/kernel/exports.inc"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "src/kernel/icall_feedback.c",
+   "kind": "concept",
+   "wl": [
+    "xbox/runtime/thunk.c (recomp_seeds.json)"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "src/kernel/recomp_icall_feedback.h",
+   "kind": "concept",
+   "wl": [
+    "xbox/runtime/thunk.c"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "src/kernel/recomp_trace.c",
+   "kind": "concept",
+   "wl": [
+    "xbox/runtime/thunk.c",
+    "xbox/runtime/crash.c"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "src/kernel/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/kernel/ (rtl.c kdata.c hal.c ex.c path.c nt_file.c ke*.c ps.c ob.c mm.c io.c xc.c)"
+   ],
+   "status": "done",
+   "notes": "Win32-bound bridges; the ordinals, argument sizes and object semantics are the reusable facts"
+  },
+  {
+   "upstream": "src/platform/mmio_decode.h",
+   "kind": "port",
+   "wl": [
+    "xbox/runtime/x86_decode.c",
+    "xbox/runtime/x86_decode.h"
+   ],
+   "status": "done",
+   "notes": "MIT; the host x86-64 fault decoder"
+  },
+  {
+   "upstream": "src/platform/**",
+   "kind": "ignore",
+   "notes": "Win32 primitive shims; wl/platform covers the targets"
+  },
+  {
+   "upstream": "src/nv2a/nv2a_regs.h",
+   "kind": "concept",
+   "license": "LGPL-2.1-or-later (xemu, upstream NOTICE)",
+   "notes": "never copy; register offsets are facts, re-derive them from envytools/nouveau"
+  },
+  {
+   "upstream": "src/nv2a/nv2a_core.c",
+   "kind": "concept",
+   "license": "LGPL v2+ (file header; missing from upstream NOTICE)",
+   "notes": "never copy"
+  },
+  {
+   "upstream": "src/nv2a/nv2a_state.h",
+   "kind": "concept",
+   "license": "LGPL v2+ (file header; missing from upstream NOTICE)",
+   "notes": "never copy"
+  },
+  {
+   "upstream": "src/nv2a/qemu_shim.h",
+   "kind": "concept",
+   "license": "hosts LGPL code (QEMU shim)",
+   "notes": "never copy"
+  },
+  {
+   "upstream": "src/nv2a/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/gpu/nv2a*.c",
+    "xbox/gpu/nv2a_regs.h"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "src/d3d/d3d8_swizzle.h",
+   "kind": "concept",
+   "wl": [
+    "xbox/gpu/xbox_tex.c",
+    "xbox/gpu/xbox_tex.h"
+   ],
+   "wl_tests": [
+    "test_codec"
+   ]
+  },
+  {
+   "upstream": "src/d3d/d3d8_combiners.*",
+   "kind": "concept",
+   "wl": [
+    "xbox/gpu/psh.c"
+   ],
+   "wl_tests": [
+    "test_xbox_psh"
+   ]
+  },
+  {
+   "upstream": "src/d3d/d3d8_vsh.*",
+   "kind": "concept",
+   "wl": [
+    "xbox/gpu/vsh.c"
+   ],
+   "wl_tests": [
+    "test_xbox_vsh"
+   ]
+  },
+  {
+   "upstream": "src/d3d/d3d8_resources.c",
+   "kind": "concept",
+   "wl": [
+    "xbox/gpu/xbox_tex.c"
+   ],
+   "wl_tests": [
+    "test_codec"
+   ],
+   "notes": "texture format table"
+  },
+  {
+   "upstream": "src/d3d/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/gpu/nv2a_gx.c",
+    "xbox/gpu/psh.c",
+    "xbox/gpu/vsh.c",
+    "xbox/gpu/xbox_tex.c"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "src/apu/**",
+   "kind": "concept",
+   "license": "LGPL-2.1-or-later (xemu, upstream NOTICE)",
+   "wl": [
+    "xbox/runtime/devices.c (the APU idle when audio is off)",
+    "xbox/apu/ (written from public descriptions, not from this)"
+   ],
+   "status": "done",
+   "notes": "never copy"
+  },
+  {
+   "upstream": "src/audio/**",
+   "kind": "concept",
+   "wl": [
+    "wl/audio"
+   ]
+  },
+  {
+   "upstream": "src/input/**",
+   "kind": "concept",
+   "wl": [
+    "wl/platform (input)"
+   ]
+  },
+  {
+   "upstream": "src/usb/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/runtime/usb_ohci.c, usb_xid.c (the OHCI controllers and gamepads, derived: third_party/README.md)"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "src/video/**",
+   "kind": "ignore",
+   "notes": "Media Foundation FMV player"
+  },
+  {
+   "upstream": "src/README.md",
+   "kind": "concept"
+  },
+  {
+   "upstream": "include/**",
+   "kind": "concept"
+  },
+  {
+   "upstream": "tests/mmio_decode/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/tests/runtime/"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "tests/kernel_*/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/tests/kernel/"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "tests/memory_*/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/tests/runtime/"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "tests/nv2a_*/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/tests/gpu"
+   ],
+   "notes": "the facts the tests pin"
+  },
+  {
+   "upstream": "tests/d3d8_smoke/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/tests/gpu/"
+   ],
+   "status": "done"
+  },
+  {
+   "upstream": "tests/fist/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/tests/recomp"
+   ],
+   "notes": "x87 store behaviour of the runtime header"
+  },
+  {
+   "upstream": "tests/fp_precision/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/tests/recomp"
+   ]
+  },
+  {
+   "upstream": "tests/mmx_*/**",
+   "kind": "concept",
+   "wl": [
+    "xbox/tests/recomp"
+   ]
+  },
+  {
+   "upstream": "tests/**",
+   "kind": "concept",
+   "notes": "C tests of the Win32 runtime: read for the facts they pin"
+  },
+  {
+   "upstream": "docs/**",
+   "kind": "concept",
+   "notes": "referred to by URL and commit (xbox/recomp/README.md); when a doc and recomp_types.h disagree, the header wins"
+  },
+  {
+   "upstream": "README.md",
+   "kind": "concept",
+   "notes": "the changelog is quoted in every brief"
+  },
+  {
+   "upstream": "CONTRIBUTORS.md",
+   "kind": "concept"
+  },
+  {
+   "upstream": "CONTRIBUTING.md",
+   "kind": "ignore"
+  },
+  {
+   "upstream": "LICENSE",
+   "kind": "vendored"
+  },
+  {
+   "upstream": "NOTICE",
+   "kind": "vendored",
+   "notes": "mirror any new LGPL file in upstream_map.json as concept with a licence note"
+  },
+  {
+   "upstream": "LICENSES/**",
+   "kind": "concept",
+   "notes": "the LGPL text; WiiLibs takes no LGPL code, so it is not vendored"
+  },
+  {
+   "upstream": "CMakeLists.txt",
+   "kind": "ignore"
+  },
+  {
+   "upstream": "**/CMakeLists.txt",
+   "kind": "ignore"
+  },
+  {
+   "upstream": "cmake/**",
+   "kind": "ignore"
+  },
+  {
+   "upstream": "Dockerfile.*",
+   "kind": "ignore",
+   "notes": "the i386 oracle image; WiiLibs uses gcc -m32"
+  },
+  {
+   "upstream": "**/.gitignore",
+   "kind": "ignore"
+  },
+  {
+   "upstream": ".gitattributes",
+   "kind": "ignore"
+  }
+ ]
+}

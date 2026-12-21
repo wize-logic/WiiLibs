@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 5 Nov 2026 19:58:35 -0500
+Subject: [PATCH] disasm: a jump table whose displacement is the slot before it
+ is measured from the next
+
+MSVC's memcpy and memmove dispatch their leading bytes with
+
+    and  eax, 3              ; 1..3, never 0 on this path
+    jmp  [eax*4 + LeadUpVec - 4]
+
+so the four bytes at the displacement are the end of the instruction in
+front of the table, not a code pointer. resync_jump_tables walked forward
+from the displacement, read no entry, and left the table to the linear
+sweep. Where the sweep's misdecode over the table does not happen to fall
+back into step, the function ended there: every arm and the epilogue after
+the table were lost, the other arms became stubs, and the tail copy jumped
+through its table into code no function covered. Dead or Alive 3's memmove
+at 0x0018DF40 ended at 0x0018DFA8 instead of 0x0018E275, and the title
+stopped at its first unaligned copy ("indirect call to 0x0018E098").
+
+When the displacement's first dword is not an in-section address, and the
+slot after it is clear of every instruction that dispatches through the
+table, the table is measured from that next slot (the same minimum entry
+count as any other table) and the displacement resolves to it, as the
+lifter already reads such a table. A table whose first slot is an address
+is measured exactly as before. On Dead or Alive 3 only memmove's bounds
+change (it absorbs the seven fragments it had been cut into).
+
+Tests: test_lead_slot_table.py.
+---
+ tools/disasm/engine.py               | 35 ++++++++++++++-
+ tools/disasm/test_lead_slot_table.py | 65 ++++++++++++++++++++++++++++
+ 2 files changed, 99 insertions(+), 1 deletion(-)
+ create mode 100644 tools/disasm/test_lead_slot_table.py
+
+diff --git a/tools/disasm/engine.py b/tools/disasm/engine.py
+index eacc8a3..357766e 100644
+--- a/tools/disasm/engine.py
++++ b/tools/disasm/engine.py
+@@ -370,7 +370,40 @@ class DisasmEngine:
+             # wide let HL2's `leave; ret 4` in as a slot.
+             ARM_WINDOW = 0x400
+             sites = self._jt_sites.get(tbl, ())
+-            anchor = self.image.read_u32_at_va(tbl) if entries else None
++            # Nor need the displacement be a slot at all. MSVC's memcpy and
++            # memmove dispatch their leading bytes with
++            #
++            #     and  eax, 3              ; 1..3, never 0 on this path
++            #     jmp  [eax*4 + LeadUpVec - 4]
++            #
++            # so the displacement's four bytes are the end of the instruction
++            # in front of the table, not an address, and the forward walk
++            # measured nothing. The table then went unskipped, the sweep's
++            # misdecode over it ended the function there, and every arm and
++            # the epilogue after it were lost (DOA3: memmove at 0x0018DF40
++            # ended at 0x0018DFA8 instead of 0x0018E275, and its tail copy
++            # jumped into code no function covered). Measure from the next
++            # slot when the first is not one; the lifter reads such a table
++            # the same way.
++            led = False
++            if not entries and not any(a < tbl + 8 and tbl + 4 < e
++                                       for a, e in sites):
++                lead = 0
++                while lead < max_entries:
++                    slot = tbl + 4 + lead * 4
++                    if slot in self.byte_tables:
++                        break
++                    target = self.image.read_u32_at_va(slot)
++                    if target is None or not (lo <= target < hi):
++                        break
++                    lead += 1
++                if lead >= min_entries:
++                    self._jt_base[tbl] = tbl + 4
++                    tbl += 4
++                    entries = lead
++                    led = True
++            anchor = (self.image.read_u32_at_va(tbl)
++                      if entries and not led else None)
+             back = 0
+             while anchor is not None and entries + back < max_entries:
+                 slot = tbl - (back + 1) * 4
+diff --git a/tools/disasm/test_lead_slot_table.py b/tools/disasm/test_lead_slot_table.py
+new file mode 100644
+index 0000000..aab07a0
+--- /dev/null
++++ b/tools/disasm/test_lead_slot_table.py
+@@ -0,0 +1,65 @@
++"""A jump table whose displacement names the slot before it is still a table.
++
++MSVC's memcpy and memmove dispatch their leading bytes with
++
++    and  eax, 3              ; 1..3, never 0 on this path
++    jmp  [eax*4 + LeadUpVec - 4]
++
++so the four bytes at the displacement are the end of the instruction in front
++of the table, not a code pointer. resync_jump_tables walked forward from the
++displacement, read no entry, and left the table to the sweep, whose misdecode
++over it ended the function there: every arm and the epilogue after it were
++lost (Dead or Alive 3: memmove at 0x0018DF40 ended at 0x0018DFA8 instead of
++0x0018E275, and its tail copy jumped into code no function covered).
++"""
++import struct
++
++from tools.disasm.functions import FunctionDetector
++from tools.disasm.labels import LabelManager
++from tools.disasm.test_returning_body_switch import BASE, _engine
++from tools.disasm.xrefs import XRefTracker
++
++ARMS = (b"\xb8\x01\x00\x00\x00\xc3" + b"\xb8\x02\x00\x00\x00\xc3"
++        + b"\xb8\x03\x00\x00\x00\xc3")
++
++
++def _lead_switch():
++    # +0:  jmp dword ptr [eax*4 + TABLE-4]      ff 24 85 <TABLE-4>
++    # +7:  mov eax, 0xc3c3c3c3                  b8 c3 c3 c3 c3 (slot 0: not an address)
++    # +12: TABLE: arm1, arm2, arm3
++    # +24: arm1: mov eax, 1 ; ret
++    # +30: arm2: mov eax, 2 ; ret
++    # +36: arm3: mov eax, 3 ; ret
++    table = BASE + 12
++    arms = (BASE + 24, BASE + 30, BASE + 36)
++    data = b"\xff\x24\x85" + struct.pack("<I", table - 4)
++    data += b"\xb8\xc3\xc3\xc3\xc3"
++    data += struct.pack("<III", *arms) + ARMS
++    return data + b"\xcc" * 16, table, arms
++
++
++def test_table_is_measured_from_the_slot_after_the_displacement():
++    data, table, arms = _lead_switch()
++    engine, _ = _engine(data)
++    assert engine.jump_tables.get(table) == table + 12
++    assert engine.jump_table_entries(table - 4) == list(arms)
++
++
++def test_function_keeps_the_arms_after_the_table():
++    data, _, arms = _lead_switch()
++    engine, image = _engine(data)
++    det = FunctionDetector(engine, image, XRefTracker(), LabelManager())
++    det.detect_all([image.section])
++    fn = det.functions[BASE]
++    assert fn.end >= arms[2] + 6, hex(fn.end)
++
++
++def test_a_slot_that_is_an_address_is_still_read_forward():
++    # A table measured from its displacement is unchanged.
++    table = BASE + 10
++    arms = (BASE + 22, BASE + 28, BASE + 34)
++    data = b"\xff\x24\x85" + struct.pack("<I", table) + b"\x8b\xff\x90"
++    data += struct.pack("<III", *arms) + ARMS
++    engine, _ = _engine(data + b"\xcc" * 16)
++    assert engine.jump_tables.get(table) == table + 12
++    assert engine.jump_table_entries(table) == list(arms)
+-- 
+2.43.0
+

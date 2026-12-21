@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Fri, 30 Oct 2026 21:54:29 -0400
+Subject: [PATCH] recomp: an invalid division gives x86's NaN, its sign set, on
+ every host
+
+An invalid division (0 / 0, inf / inf) on the x87 or with SSE gives the
+default NaN, the "real indefinite": quiet, with the sign set (0xFFC00000
+as a float, 0xFFF8000000000000 as a double; Intel SDM vol. 1, 4.8.3.7 and
+table 4-3, and 11.5.2.2 for SSE). PowerPC and ARM give the same NaN with
+the sign clear (0x7FC00000). Every NaN test agrees on the two, but a title
+that keeps the NaN in memory keeps the sign with it, and its memory is no
+longer what it is on x86.
+
+Halo decays an array of floats each frame as value / count - k; with a
+count of 0 the value is 0 / 0 and stays a NaN from then on. On a PowerPC
+host every such float held 0x7FC00000 where the Xbox holds 0xFFC00000:
+WiiLibs' compare of a PowerPC run's guest memory with an x86 run's parted
+there (frame 35 of the main menu), and nowhere else.
+
+The lifter now emits each division (fdiv, fdivr, fidiv, fidivr and their
+pop forms, divss, divsd) as RECOMP_FDIV(a, b), and XMM_DIV (divps) uses it
+lane by lane. On an x86 host, or a compiler without GCC's extensions, it
+is the plain division. Elsewhere it is the division, then, when the
+quotient is a NaN and neither operand was one, the quotient's sign set: a
+NaN operand goes through unchanged, as on x86. That costs a compare of the
+quotient with itself and a branch not taken, at divisions only (the other
+invalid operations, inf - inf and 0 * inf, would need the test at every
+addition and multiplication). g_recomp_fdiv_host_nan, a weak int the
+runtime may define, keeps the host's NaN when nonzero.
+
+The x87-locals, register-locals and touched-state passes count
+RECOMP_FDIV among the names that only compute from their operands.
+---
+ templates/runtime/recomp_types.h        | 28 +++++++++++-
+ tools/recomp/lifter.py                  | 11 +++--
+ tools/recomp/test_fpu_branch.py         |  2 +-
+ tools/recomp/test_lifter_fdiv_nan.py    | 57 +++++++++++++++++++++++++
+ tools/recomp/test_lifter_fpu.py         |  2 +-
+ tools/recomp/test_lifter_fpu_reverse.py |  8 ++--
+ tools/recomp/touched.py                 |  2 +-
+ tools/recomp/x87_locals.py              |  4 +-
+ 8 files changed, 100 insertions(+), 14 deletions(-)
+ create mode 100644 tools/recomp/test_lifter_fdiv_nan.py
+
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index 214b59c..29c7f02 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -320,6 +320,32 @@ static inline double recomp_fp_round24(double x) {
+  * state the lifter keeps in locals (--x87-locals) passes its local copy. */
+ #define RECOMP_FP_PC_CW(cw, x) (((cw) & 0x300u) ? (double)(x) : recomp_fp_round24(x))
+ #define RECOMP_FP_PC(x) RECOMP_FP_PC_CW(g_fp_control_word, x)
++/* RECOMP_FDIV(a, b) is a / b with x86's NaN when the division is invalid (0 / 0, inf / inf):
++ * the x87 and SSE give their default NaN, the "real indefinite" -- quiet, sign set: 0xFFC00000
++ * as a float, 0xFFF8000000000000 as a double (Intel SDM vol. 1, 4.8.3.7 and table 4-3; 11.5.2.2
++ * for SSE) -- where PowerPC and ARM give the same NaN with the sign clear (0x7FC00000). Every NaN
++ * test agrees on the two, but a title that keeps the NaN in memory keeps the sign with it: a
++ * value decayed each frame as value / count - k, with a count of 0, holds the NaN from then on,
++ * and the guest's memory is no longer what it is on x86 (a compare of two runs' memory, a hash
++ * of it, code that reads the float's bits). A NaN operand goes through unchanged, as on x86; only
++ * the NaN the division makes is given the sign. On an x86 host the division is the hardware's;
++ * elsewhere it costs one compare of the quotient with itself and a branch, at divisions only.
++ * g_recomp_fdiv_host_nan set to nonzero at run time keeps the host's NaN (a weak definition here,
++ * so a runtime may define it). */
++#if defined(__GNUC__)
++__attribute__((weak)) int g_recomp_fdiv_host_nan;
++#endif
++#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__) || !defined(__GNUC__)
++#define RECOMP_FDIV(a, b) ((a) / (b))
++#else
++#define RECOMP_FDIV(a, b) __extension__({ \
++    __auto_type _rfdiv_a = (a); __auto_type _rfdiv_b = (b); \
++    __auto_type _rfdiv_q = _rfdiv_a / _rfdiv_b; \
++    if (__builtin_expect(_rfdiv_q != _rfdiv_q, 0) && _rfdiv_a == _rfdiv_a && _rfdiv_b == _rfdiv_b \
++        && !signbit(_rfdiv_q) && !g_recomp_fdiv_host_nan) \
++        _rfdiv_q = -_rfdiv_q; \
++    _rfdiv_q; })
++#endif
+ #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
+ /* Values in the existing double-backed stack are all representable as normal
+  * x87 extended values, including binary64 subnormals. Empty stack tags and
+@@ -861,7 +887,7 @@ static inline RecompXmm XMM_MOVE_HIGH_TO_LOW(RecompXmm a, RecompXmm b) {
+ RECOMP_XMM_LANEWISE(XMM_ADD, a.f[i] + b.f[i])
+ RECOMP_XMM_LANEWISE(XMM_SUB, a.f[i] - b.f[i])
+ RECOMP_XMM_LANEWISE(XMM_MUL, a.f[i] * b.f[i])
+-RECOMP_XMM_LANEWISE(XMM_DIV, a.f[i] / b.f[i])
++RECOMP_XMM_LANEWISE(XMM_DIV, RECOMP_FDIV(a.f[i], b.f[i]))
+ /* MINPS/MAXPS return the second operand when the lanes are unordered or
+  * equal -- that is the hardware's tie-break, not a C fmin/fmax. */
+ RECOMP_XMM_LANEWISE(XMM_MIN, (a.f[i] < b.f[i]) ? a.f[i] : b.f[i])
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index ac0f292..7cc69a8 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -3851,7 +3851,8 @@ class Lifter:
+                 return [_sse_write(ops[0], f"{_sse_read(ops[0])} * {_sse_read(ops[1])}") + f" /* {m} */"]
+         if m in ("divss", "divsd"):
+             if nops >= 2:
+-                return [_sse_write(ops[0], f"{_sse_read(ops[0])} / {_sse_read(ops[1])}") + f" /* {m} */"]
++                return [_sse_write(ops[0], f"RECOMP_FDIV({_sse_read(ops[0])}, {_sse_read(ops[1])})")
++                        + f" /* {m} */"]
+         if m in ("sqrtss", "sqrtsd"):
+             if nops >= 2:
+                 fn = "sqrt" if m == "sqrtsd" else "sqrtf"
+@@ -4198,9 +4199,11 @@ class Lifter:
+             pops = m.endswith("p")
+ 
+             def _combine(dst, src):
+-                if cop in ("+", "*") or not reverse:
+-                    return f"{dst} = RECOMP_FP_PC({dst} {cop} {src});"
+-                return f"{dst} = RECOMP_FP_PC({src} {cop} {dst});"   # reversed sub/div
++                a, b = (src, dst) if reverse and cop in ("-", "/") else (dst, src)   # reversed sub/div
++                if cop == "/":
++                    # an invalid division gives x86's NaN, its sign set, on every host
++                    return f"{dst} = RECOMP_FP_PC(RECOMP_FDIV({a}, {b}));"
++                return f"{dst} = RECOMP_FP_PC({a} {cop} {b});"
+ 
+             # Memory operand: dst is st0, no pop (memory forms never pop).
+             if ops and ops[0].type == "mem":
+diff --git a/tools/recomp/test_fpu_branch.py b/tools/recomp/test_fpu_branch.py
+index de74fa7..c33b9a3 100644
+--- a/tools/recomp/test_fpu_branch.py
++++ b/tools/recomp/test_fpu_branch.py
+@@ -181,7 +181,7 @@ def test_arith_honors_operands():
+     assert "fp_top() = RECOMP_FP_PC(MEMF(0xK) - fp_top())" in o, o
+     # fdivrp st(1), st(0): st1 = st0 / st1, pop
+     o = lift("fdivrp", [st1, st0], "st(1), st(0)")
+-    assert "fp_st1() = RECOMP_FP_PC(fp_top() / fp_st1()); fp_pop();" in o, o
++    assert "fp_st1() = RECOMP_FP_PC(RECOMP_FDIV(fp_top(), fp_st1())); fp_pop();" in o, o
+ 
+ 
+ def test_fcom_pop_counts():
+diff --git a/tools/recomp/test_lifter_fdiv_nan.py b/tools/recomp/test_lifter_fdiv_nan.py
+new file mode 100644
+index 0000000..74d0e2b
+--- /dev/null
++++ b/tools/recomp/test_lifter_fdiv_nan.py
+@@ -0,0 +1,57 @@
++"""An invalid division (0 / 0, inf / inf) gives x86's default NaN, its sign set, on every host:
++the lifter emits each division as RECOMP_FDIV(a, b), which the runtime header makes the plain
++division on an x86 host and the division with the sign set on its NaN elsewhere."""
++import re
++import unittest
++from pathlib import Path
++
++from .disasm import Instruction, Operand
++from .lifter import Lifter
++
++HEADER = Path(__file__).resolve().parents[2] / "templates" / "runtime" / "recomp_types.h"
++
++
++def _insn(mnemonic, op_str, operands):
++    instruction = Instruction(0, 4, mnemonic, op_str, "")
++    instruction.operands = operands
++    return instruction
++
++
++def _reg(name):
++    return Operand(type="reg", reg=name)
++
++
++def _mem(base=None, disp=0, size=4):
++    return Operand(type="mem", mem_base=base, mem_disp=disp, mem_size=size)
++
++
++class FdivNanTest(unittest.TestCase):
++    def test_x87_divisions_go_through_recomp_fdiv(self):
++        lift = Lifter().lift_instruction
++        self.assertIn("fp_top() = RECOMP_FP_PC(RECOMP_FDIV(fp_top(), MEMD(eax)));",
++                      lift(_insn("fdiv", "qword ptr [eax]", [_mem("eax", size=8)]))[0])
++        self.assertIn("fp_top() = RECOMP_FP_PC(RECOMP_FDIV((double)SMEM16(ecx + 4), fp_top()));",
++                      lift(_insn("fidivr", "word ptr [ecx + 4]", [_mem("ecx", 4, size=2)]))[0])
++
++    def test_other_x87_arithmetic_is_unchanged(self):
++        lift = Lifter().lift_instruction
++        for m, op in (("fmul", "*"), ("fadd", "+"), ("fsub", "-")):
++            out = lift(_insn(m, "dword ptr [eax]", [_mem("eax")]))[0]
++            self.assertIn(f"fp_top() = RECOMP_FP_PC(fp_top() {op} MEMF(eax));", out)
++            self.assertNotIn("RECOMP_FDIV", out)
++
++    def test_sse_scalar_division_goes_through_recomp_fdiv(self):
++        out = Lifter().lift_instruction(_insn("divss", "xmm0, xmm1", [_reg("xmm0"), _reg("xmm1")]))
++        self.assertEqual(["xmm0.f[0] = RECOMP_FDIV(xmm0.f[0], xmm1.f[0]); /* divss */"], out)
++
++    def test_header_defines_it_for_both_kinds_of_host(self):
++        text = HEADER.read_text(encoding="utf-8")
++        self.assertEqual(2, len(re.findall(r"#define RECOMP_FDIV\(a, b\)", text)))
++        self.assertIn("#define RECOMP_FDIV(a, b) ((a) / (b))", text)
++        self.assertIn("RECOMP_XMM_LANEWISE(XMM_DIV, RECOMP_FDIV(a.f[i], b.f[i]))", text)
++        # the packed form and the scalar forms share it, and the NaN operands pass through
++        self.assertIn("_rfdiv_a == _rfdiv_a && _rfdiv_b == _rfdiv_b", text)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/recomp/test_lifter_fpu.py b/tools/recomp/test_lifter_fpu.py
+index b136109..15940fb 100644
+--- a/tools/recomp/test_lifter_fpu.py
++++ b/tools/recomp/test_lifter_fpu.py
+@@ -62,7 +62,7 @@ class FpuLifterTest(unittest.TestCase):
+ 
+         self.assertEqual(
+             Lifter().lift_instruction(instruction),
+-            ["fp_top() = RECOMP_FP_PC(fp_top() / MEMF(0x123456)); "
++            ["fp_top() = RECOMP_FP_PC(RECOMP_FDIV(fp_top(), MEMF(0x123456))); "
+              "/* fdiv dword ptr [0x00123456] */"],
+         )
+ 
+diff --git a/tools/recomp/test_lifter_fpu_reverse.py b/tools/recomp/test_lifter_fpu_reverse.py
+index 1c1ffc2..b1ec5bd 100644
+--- a/tools/recomp/test_lifter_fpu_reverse.py
++++ b/tools/recomp/test_lifter_fpu_reverse.py
+@@ -29,7 +29,7 @@ class FpuReverseFormTest(unittest.TestCase):
+         lifted = _lift("fdivr", "dword ptr [0x281250]", [_mem(disp=0x281250)])
+ 
+         self.assertEqual(len(lifted), 1)
+-        self.assertIn("fp_top() = RECOMP_FP_PC(MEMF(0x281250) / fp_top());", lifted[0])
++        self.assertIn("fp_top() = RECOMP_FP_PC(RECOMP_FDIV(MEMF(0x281250), fp_top()));", lifted[0])
+         self.assertNotIn("/* FPU:", lifted[0])
+ 
+     def test_fsubr_subtracts_the_stack_top_from_the_operand(self):
+@@ -39,14 +39,14 @@ class FpuReverseFormTest(unittest.TestCase):
+         self.assertIn("fp_top() = RECOMP_FP_PC(MEMF(eax + 0x10) - fp_top());", lifted[0])
+ 
+     def test_reverse_pop_forms_use_the_reversed_operand_order(self):
+-        self.assertIn("fp_st1() = RECOMP_FP_PC(fp_top() / fp_st1()); fp_pop();",
++        self.assertIn("fp_st1() = RECOMP_FP_PC(RECOMP_FDIV(fp_top(), fp_st1())); fp_pop();",
+                       _lift("fdivrp", "st(1)", [])[0])
+         self.assertIn("fp_st1() = RECOMP_FP_PC(fp_top() - fp_st1()); fp_pop();",
+                       _lift("fsubrp", "st(1)", [])[0])
+ 
+     def test_forward_forms_keep_their_original_operand_order(self):
+         """The reverse cases must not disturb the plain ones."""
+-        self.assertIn("fp_top() = RECOMP_FP_PC(fp_top() / MEMF(eax));",
++        self.assertIn("fp_top() = RECOMP_FP_PC(RECOMP_FDIV(fp_top(), MEMF(eax)));",
+                       _lift("fdiv", "dword ptr [eax]", [_mem(base="eax")])[0])
+         self.assertIn("fp_top() = RECOMP_FP_PC(fp_top() - MEMF(eax));",
+                       _lift("fsub", "dword ptr [eax]", [_mem(base="eax")])[0])
+@@ -55,7 +55,7 @@ class FpuReverseFormTest(unittest.TestCase):
+         lifted = _lift("fidiv", "dword ptr [esp + 8]",
+                        [_mem(base="esp", disp=8)])
+ 
+-        self.assertIn("fp_top() = RECOMP_FP_PC(fp_top() / (double)SMEM32(esp + 8));", lifted[0])
++        self.assertIn("fp_top() = RECOMP_FP_PC(RECOMP_FDIV(fp_top(), (double)SMEM32(esp + 8)));", lifted[0])
+ 
+         word = _lift("fisubr", "word ptr [ebx + 0xbc]",
+                      [_mem(base="ebx", disp=0xBC, size=2)])
+diff --git a/tools/recomp/touched.py b/tools/recomp/touched.py
+index 1013111..91a5cd8 100644
+--- a/tools/recomp/touched.py
++++ b/tools/recomp/touched.py
+@@ -46,7 +46,7 @@ _PURE = frozenset("""
+     MEM8 MEM16 MEM32 MEM64 SMEM8 SMEM16 SMEM32 SMEM64 MEMF MEMD MEMF_SET MEMD_SET XBOX_PTR
+     LO8 HI8 LO16 SET_LO8 SET_HI8 SET_LO16 SX8 SX16 ZX8 ZX16 PUSH32 POP32
+     CMP_EQ CMP_NE CMP_L CMP_LE CMP_G CMP_GE CMP_B CMP_BE CMP_A CMP_AE TEST_Z TEST_NZ TEST_S
+-    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_BACKEDGE
++    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_FDIV RECOMP_BACKEDGE
+     RECOMP_ATOMIC_CAS32 RECOMP_ATOMIC_ADD32 ROL8 ROL16 ROL32 ROR8 ROR16 ROR32 RC_ROT
+     RECOMP_ABI_CALL
+     memcpy memset memmove fabs fabsf sqrt sqrtf sin cos tan atan atan2 log log2 log10 exp exp2
+diff --git a/tools/recomp/x87_locals.py b/tools/recomp/x87_locals.py
+index f60c1da..1f232fe 100644
+--- a/tools/recomp/x87_locals.py
++++ b/tools/recomp/x87_locals.py
+@@ -87,7 +87,7 @@ _TRANSPARENT = frozenset("""
+     PUSH32 POP32 XBOX_PTR
+     LO8 HI8 LO16 SET_LO8 SET_HI8 SET_LO16 SX8 SX16 ZX8 ZX16
+     CMP_EQ CMP_NE CMP_L CMP_LE CMP_G CMP_GE CMP_B CMP_BE CMP_A CMP_AE TEST_Z TEST_NZ
+-    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW
++    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_FDIV
+     RECOMP_BACKEDGE RECOMP_ATOMIC_CAS32 RECOMP_ATOMIC_ADD32
+     ROL8 ROL16 ROL32 ROR8 ROR16 ROR32 RC_ROT
+     recomp_fist recomp_frndint recomp_f80_load recomp_f80_store recomp_fscale recomp_fxam recomp_cvt_si32
+@@ -132,7 +132,7 @@ _REG_READERS = frozenset("""
+     MEM8 MEM16 MEM32 MEM64 SMEM8 SMEM16 SMEM32 SMEM64 MEMF MEMD MEMF_SET MEMD_SET XBOX_PTR
+     LO8 HI8 LO16 SX8 SX16 ZX8 ZX16
+     CMP_EQ CMP_NE CMP_L CMP_LE CMP_G CMP_GE CMP_B CMP_BE CMP_A CMP_AE TEST_Z TEST_NZ
+-    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW
++    RECOMP_PARITY8 RECOMP_DF_STEP RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_FP_PC_CW RECOMP_FDIV
+     RECOMP_ATOMIC_CAS32 RECOMP_ATOMIC_ADD32 ROL8 ROL16 ROL32 ROR8 ROR16 ROR32
+ """.split())
+ 

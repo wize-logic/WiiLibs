@@ -1,0 +1,569 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 05 Nov 2026 07:57:14 -0500
+Subject: [PATCH] recomp: --x87-relaxed computes a function's x87 arithmetic without the precision rounding where its values cannot leave it
+
+The lifter rounds the result of every x87 arithmetic operation to the
+precision the control word selects (RECOMP_FP_PC): for PC=24, the single
+precision Direct3D-era titles run the FPU in, a test of the control word
+and a rounding of the double to float after each fadd, fsub, fmul, fdiv
+and fsqrt. That is exact, and on a host without extended precision it is
+most of the cost of float code that is otherwise a load, an operation and
+a store.
+
+--x87-relaxed drops that rounding in the functions whose x87 values cannot
+leave them in a register (x87_relaxed.py): no value comes in or goes back
+on the x87 stack (each function's effect on the stack, the caller's slots
+it uses and the depth it leaves, is followed statically through its body
+and its callees', from the callees up, with a greatest fixpoint for
+recursion; an indirect call is taken to leave the stack alone and allowed
+only where the stack is empty, as the calling conventions call), and none
+is stored as a double or an 80-bit value. Their values end in float
+stores, compares, integer conversions and pops: the chain is computed in
+double precision and rounded once, at the float store. The result is not
+the x87's bit for bit (it is closer to the exact one), so this is an
+option for a title checked to behave the same with it. --x87-relaxed-ret
+takes functions that return one float in st(0) too.
+---
+ tools/recomp/__main__.py         |    9 +++++++++
+ tools/recomp/test_x87_relaxed.py |  101 ++++++++++++++++++++++++++++++++++++++++
+ tools/recomp/translator.py       |   22 +++++++++++++++++++++-
+ tools/recomp/x87_relaxed.py      |  329 ++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 460 insertions(+), 1 deletions(-)
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -382,6 +382,13 @@
+     parser.add_argument("--status-dead", action="store_true",
+                         help="With --live-out: an `fnstsw ax` whose AX nothing reads (every path writes it "
+                              "first, or returns to callers that do not read eax) is dropped (status_word.py)")
++    parser.add_argument("--x87-relaxed", action="store_true",
++                        help="The x87 arithmetic of a function whose float values cannot leave it in a "
++                             "register (none comes in or goes back on the x87 stack, none is stored as a "
++                             "double) is computed in double precision, without the control word's "
++                             "precision rounding after each operation; not bit-exact (x87_relaxed.py)")
++    parser.add_argument("--x87-relaxed-ret", action="store_true",
++                        help="With --x87-relaxed: functions that return one float in st(0) too")
+     parser.add_argument("--ret-unread", action="store_true",
+                         help="With --stack-locals: a direct call to a function that neither reads "
+                              "nor writes its return address, nor does anything it calls, moves "
+@@ -487,6 +494,8 @@
+     translator.translator.live_out = args.live_out
+     translator.translator.rc_livein = args.rc_livein
+     translator.translator.status_dead = args.status_dead
++    translator.translator.x87_relaxed = args.x87_relaxed
++    translator.translator.x87_relaxed_ret = args.x87_relaxed and args.x87_relaxed_ret
+     translator.translator.mem_disp = args.mem_disp
+     translator.translator.stack_disp = args.stack_disp
+ 
+diff --git a/tools/recomp/test_x87_relaxed.py b/tools/recomp/test_x87_relaxed.py
+new file mode 100644
+--- /dev/null
++++ b/tools/recomp/test_x87_relaxed.py
+@@ -0,0 +1,101 @@
++"""
++--x87-relaxed: the x87 arithmetic of a function whose float values cannot
++leave it in a register drops the precision control's rounding
++(x87_relaxed.relaxed_functions, x87_relaxed.relax).
++"""
++
++import os
++import sys
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import x87_relaxed  # noqa: E402
++from tools.recomp.translator import FP_STACK_MACROS, FP_STACK_UNDEFS  # noqa: E402
++
++
++def _fn(name, body):
++    return ["void %s(void)" % name, "{"] + FP_STACK_MACROS + body + FP_STACK_UNDEFS + ["}", ""]
++
++
++def _call(name, ret=0x1000):
++    return "    PUSH32(esp, 0x%08Xu); RECOMP_ABI_CALL(0x%su, %s); /* call */" % (ret, name[4:], name)
++
++
++# floats in, a product stored as a float, a compare and a conversion
++LEAF = ["    fp_push(MEMF(0x2000)); /* fld */",
++        "    fp_top() = RECOMP_FP_PC(fp_top() * MEMF(0x2004)); /* fmul */",
++        "    fp_push(MEMF(0x2008));",
++        "    fp_st1() = RECOMP_FP_PC(fp_st1() + fp_top()); fp_pop(); /* faddp */",
++        "    g_fp_cmp = RECOMP_FCMP(fp_top(), MEMF(0x200C)); g_fp_cc = RECOMP_FCMP_CC(g_fp_cmp);",
++        "    MEM32(0x2010) = (int32_t)recomp_fist(fp_top(), g_fp_control_word, 32);",
++        "    MEMF_SET(0x2014, (float)fp_top()); fp_pop(); /* fstp */",
++        "    return;"]
++# a float result in st(0)
++PUSHER = ["    fp_push(MEMF(0x2000));", "    fp_top() = RECOMP_FP_PC(sqrt(fp_top())); /* fsqrt */", "    return;"]
++# a conversion that pops its caller's st(0) (__ftol)
++FTOL = ["    MEM32(0x2020) = (int32_t)recomp_fist(fp_top(), 0x0C00u, 32); fp_pop();", "    return;"]
++
++
++def _funcs():
++    return {
++        "sub_00001000": _fn("sub_00001000", LEAF),
++        "sub_00002000": _fn("sub_00002000", PUSHER),
++        "sub_00003000": _fn("sub_00003000", FTOL),
++        # stores the callee's float result, and converts its own with __ftol
++        "sub_00004000": _fn("sub_00004000", [_call("sub_00002000"),
++                                             "    fp_top() = RECOMP_FP_PC(fp_top() * 2.0);",
++                                             "    MEMF_SET(0x2030, (float)fp_top()); fp_pop();",
++                                             "    fp_push(MEMF(0x2034));",
++                                             "    fp_top() = RECOMP_FP_PC(fp_top() - 1.0);",
++                                             _call("sub_00003000"), "    return;"]),
++        # stores an x87 value as a double
++        "sub_00005000": _fn("sub_00005000", ["    fp_push(MEMF(0x2000));", "    fp_top() = RECOMP_FP_PC(fp_top() * 3.0);",
++                                             "    MEMD_SET(0x2040, fp_top()); fp_pop();", "    return;"]),
++        # reads its caller's st(0)
++        "sub_00006000": _fn("sub_00006000", ["    fp_top() = RECOMP_FP_PC(fp_top() * 3.0);", "    return;"]),
++        # calls itself with its own value live: leaves the stack alone if its body does, given the calls do
++        "sub_00007000": _fn("sub_00007000", ["    fp_push(MEMF(0x2000) + (double)ecx);",
++                                             "    if (ecx == 0) goto loc_00007020;", "    ecx = ecx - 1;",
++                                             _call("sub_00007000", 0x7010), "    ecx = ecx + 1;", "loc_00007020: ;",
++                                             "    fp_top() = RECOMP_FP_PC(fp_top() * 3.0);",
++                                             "    MEMF_SET(0x2050, (float)fp_top()); fp_pop();", "    return;"]),
++        # an indirect call with a value of its own on the stack: not as code calls
++        "sub_00008000": _fn("sub_00008000", ["    fp_push(MEMF(0x2000));", "    fp_top() = RECOMP_FP_PC(fp_top() * 3.0);",
++                                             "    RECOMP_ICALL(eax);",
++                                             "    MEMF_SET(0x2060, (float)fp_top()); fp_pop();", "    return;"]),
++        # one on an empty stack: taken to leave it alone; one whose float result is stored: the store pops
++        # below the depth followed (needs a caller's slot), so not relaxed
++        "sub_0000B000": _fn("sub_0000B000", ["    fp_push(MEMF(0x2000));", "    fp_top() = RECOMP_FP_PC(fp_top() * 3.0);",
++                                             "    MEMF_SET(0x2080, (float)fp_top()); fp_pop();",
++                                             "    RECOMP_ICALL(eax);", "    return;"]),
++        "sub_0000C000": _fn("sub_0000C000", ["    RECOMP_ICALL(eax);",
++                                             "    fp_top() = RECOMP_FP_PC(fp_top() * 3.0);",
++                                             "    MEMF_SET(0x2090, (float)fp_top()); fp_pop();", "    return;"]),
++        # a wrapper with no x87 code that passes the float result of its callee on
++        "sub_00009000": _fn("sub_00009000", [_call("sub_00002000"), "    return;"]),
++        "sub_0000A000": _fn("sub_0000A000", [_call("sub_00009000"),
++                                             "    fp_top() = RECOMP_FP_PC(fp_top() * 2.0);",
++                                             "    MEMF_SET(0x2070, (float)fp_top()); fp_pop();", "    return;"]),
++    }
++
++
++def test_what_is_relaxed():
++    names, eff = x87_relaxed.relaxed_functions(_funcs())
++    assert eff["sub_00001000"] == (0, 0) and eff["sub_00002000"] == (0, 1) and eff["sub_00003000"] == (1, -1)
++    assert eff["sub_00006000"] == (1, 0) and eff["sub_00007000"] == (0, 0) and eff["sub_00009000"] == (0, 1)
++    assert "sub_00008000" not in eff and eff["sub_0000B000"] == (0, 0) and "sub_0000C000" not in eff
++    assert names == {"sub_00001000", "sub_00004000", "sub_00007000", "sub_0000A000", "sub_0000B000"}, sorted(names)
++
++
++def test_ret_too():
++    names, _ = x87_relaxed.relaxed_functions(_funcs(), ret_too=True)
++    assert names == {"sub_00001000", "sub_00002000", "sub_00004000", "sub_00007000", "sub_0000A000",
++                     "sub_0000B000"}, sorted(names)
++
++
++def test_relax_text():
++    lines, n = x87_relaxed.relax(_fn("sub_00001000", LEAF + PUSHER[1:2]))
++    text = "\n".join(lines)
++    assert n == 3 and "RECOMP_FP_PC" not in text
++    assert "fp_top() = (fp_top() * MEMF(0x2004)); /* fmul */" in text
++    assert "fp_top() = (sqrt(fp_top())); /* fsqrt */" in text
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -39,6 +39,7 @@
+ from . import touched
+ from . import livein
+ from .status_word import drop_dead_status
++from . import x87_relaxed
+ 
+ 
+ # Float compares snapshot at the compare as well, and their conditions read
+@@ -498,7 +499,8 @@
+ # summary.json follow. The fixpoints over the summaries stay serial.
+ _FINISH_COUNTERS = ("stack_slots", "stack_accesses", "kept_sites",
+                     "rodata_const_count", "ret_unread_sites", "mem_disp_count",
+-                    "reg_args_bodies", "reg_args_sites", "status_dead_count")
++                    "reg_args_bodies", "reg_args_sites", "status_dead_count",
++                    "x87_relaxed_ops")
+ _FINISH_TALLIES = ("stack_stats", "x87_stats")
+ 
+ # --reg-args: a generated function's signature, and the calls of one by name
+@@ -642,6 +644,14 @@
+         # (--status-dead, status_word.py)
+         self.status_dead = False
+         self.status_dead_count = 0
++        # the x87 operations of a function whose float values cannot leave it
++        # in a register computed without the precision control's rounding
++        # (--x87-relaxed, x87_relaxed.py; x87_relaxed_ret: functions that
++        # return a float in st(0) too)
++        self.x87_relaxed = False
++        self.x87_relaxed_ret = False
++        self.relaxed_names = frozenset()
++        self.x87_relaxed_ops = 0
+         self.eax_first = self.eax_every = frozenset()
+         self.reg_args_bodies = 0
+         self.reg_args_sites = 0
+@@ -3833,6 +3843,8 @@
+             self.touched = touched.analyse(pending, map)
+             if self.x87_balanced:
+                 self.touched = touched.balanced(pending, self.touched)
++        if self.x87_relaxed:
++            self.relaxed_names, _ = x87_relaxed.relaxed_functions(pending, ret_too=self.x87_relaxed_ret, map=map)
+         reads = None
+         if self.callee_livein or (self.rc_livein and self.reg_args):
+             reads = livein.analyse(pending, map)
+@@ -3879,6 +3891,11 @@
+         rc_name, rc = self._reg_args_for(lines)
+         rc_body = False
+         live = None
++        if self.relaxed_names:
++            m = next((m for m in map(_SIGNATURE.fullmatch, lines) if m), None)
++            if m is not None and m.group(1) in self.relaxed_names:
++                lines, n = x87_relaxed.relax(lines)
++                self.x87_relaxed_ops += n
+         if self.live is not None:
+             m = next((m for m in map(_SIGNATURE.fullmatch, lines) if m), None)
+             if m is not None and m.group(1) in self.live.out:
+@@ -4498,6 +4515,9 @@
+                                     for g in sorted(livein.LIVE_GLOBALS)}}
+         if getattr(self.translator, "status_dead", False):
+             stats["status_dead"] = self.translator.status_dead_count
++        if getattr(self.translator, "x87_relaxed", False):
++            stats["x87_relaxed"] = {"functions": len(self.translator.relaxed_names),
++                                    "operations": self.translator.x87_relaxed_ops}
+         if getattr(self.translator, "rc_names", None):
+             stats["reg_args"] = {"functions": len(self.translator.rc_names),
+                                  "bodies": self.translator.reg_args_bodies,
+diff --git a/tools/recomp/x87_relaxed.py b/tools/recomp/x87_relaxed.py
+new file mode 100644
+--- /dev/null
++++ b/tools/recomp/x87_relaxed.py
+@@ -0,0 +1,329 @@
++"""
++x87 arithmetic without the precision control's rounding where nothing can
++tell the difference but the low bits of a float.
++
++The lifter keeps the x87 registers as doubles and rounds the result of each
++arithmetic operation (fadd, fsub, fmul, fdiv, fsqrt and their forms) to the
++precision the control word's PC field selects: RECOMP_FP_PC(x) is a test of
++the control word and, for PC=24 (the single precision Direct3D-era titles
++run the FPU in), a rounding of the double to float and back -- on PowerPC a
++frsp with its exception test, and the control word's test, after every
++operation. That is exact x87 behaviour for every result in float range.
++
++Most float code in a title computes a few values from floats in memory and
++stores them back as floats, compares them or converts them to integers.
++There the intermediate rounding decides only the last bit or so of what is
++stored: without it, the chain is computed in double precision and rounded
++once, at the store (or compared, or converted, unrounded). The result is
++the exact one more often than the x87's, not less, but it is not the
++x87's bit for bit, so this is an option (--x87-relaxed), for a title that
++has been checked to play the same with it.
++
++A function is relaxed when its x87 values cannot leave it in a register:
++
++  * it neither reads nor writes a stack slot that was there when it was
++    entered (no argument comes in on the x87 stack);
++  * it leaves the stack as deep as it found it on every return (no float
++    result goes back in st(0));
++  * what each direct call does to the stack is known: the callee's effect
++    (how many of its caller's slots it uses, the depth it leaves) is
++    followed statically through its body as for the function itself, from
++    the callees up, so a float result (a push) or a conversion that pops
++    its operand (__ftol) is accounted for; an indirect call or a function
++    that is not generated is taken to leave the stack alone, and is allowed
++    only where the stack is empty, as x86's calling conventions call; a
++    callee whose effect is not known, a statement whose depth is not
++    static, setjmp, or a join at two depths and the function is not
++    relaxed;
++  * it stores no x87 value as a double or as an 80-bit value (a double in
++    memory would carry the extra precision to whoever reads it).
++
++Its values then end in float stores, compares, integer conversions and
++pops, and only its own operations lose their rounding: a callee's float
++result is still rounded as the x87 rounds it. x87_relaxed.ret_too extends
++this to functions that return one float in st(0) (their caller then gets
++the unrounded result): not the default.
++"""
++
++import re
++
++from .x87_locals import _NotLocal, _function_bounds, _nodes, _protect, _rewrite, _LEFTOVER, _CALLISH, _match_paren
++from .touched import _PURE, _PURE_PREFIX, _strip
++
++__all__ = ["relaxed_functions", "relax", "x87_effect"]
++
++# What effect_of answers for code the walk cannot see (an indirect call, a
++# function that is not generated): its effect is taken to be none, where the
++# stack is empty (x86's calling conventions call with an empty x87 stack, and a
++# callee gives back at most a float result in st(0)). A wrong guess cannot make
++# a function relaxed that is not: a value such a callee leaves is read or
++# popped below the depth the walk follows, which makes the function need its
++# caller's slots.
++UNKNOWN = "?"
++
++_SUB = re.compile(r"\bsub_[0-9A-Fa-f]{8}\w*\b")
++_FP_PC = re.compile(r"\bRECOMP_FP_PC\s*\(")
++_WIDE_STORE = re.compile(r"\bMEMD_SET\s*\([^;]*\bfp_(?:top|st1|st)\b|\brecomp_f80_store\b")
++_MEM_FORM = re.compile(r"(S?MEM(8|16|32|64|F|D)|MEM[FD]_SET)_(D|SP)")
++_NOT_CALLS = frozenset(("if", "for", "while", "switch", "return", "sizeof", "do"))
++
++
++def _calls(code):
++    """(the generated functions a statement calls, whether it calls anything else)"""
++    subs = _SUB.findall(code)
++    other = False
++    for m in _CALLISH.finditer(code):
++        name = m.group(1)
++        if name in _NOT_CALLS or name in _PURE or name.startswith(_PURE_PREFIX) or _MEM_FORM.fullmatch(name):
++            continue
++        if _SUB.fullmatch(name):
++            continue
++        other = True
++    return subs, other
++
++
++class _Shape:
++    """One function's body as the walk needs it, read once: per node its
++    successors, and what it does to the stack at depth 0 (a statement's
++    depth change and the highest stack position below its entry depth it
++    names, a call's callees, a return); or why it cannot be followed."""
++    __slots__ = ("nodes", "why", "x87")
++
++    def __init__(self):
++        self.nodes, self.why, self.x87 = [], None, False
++
++
++def _shape(lines):
++    sh = _Shape()
++    bounds = _function_bounds(lines)
++    if bounds is None:
++        sh.why = "no body"
++        return sh
++    lo, hi = bounds
++    if re.search(r"setjmp|longjmp", "\n".join(lines[lo:hi])):
++        sh.why = "setjmp"
++        return sh
++    try:
++        nodes = _nodes(lines, lo, hi)
++    except _NotLocal:
++        sh.why = "not local"
++        return sh
++    labels = {n.label: x for x, n in enumerate(nodes) if n.kind == "label"}
++    if any(g not in labels for n in nodes for g in n.gotos):
++        sh.why = "a goto out"
++        return sh
++
++    def step(code):
++        """(depth change, highest position named relative to the entry depth) or None"""
++        if not _LEFTOVER.search(code):
++            return 0, -1
++        r = _rewrite(code, 0, x87=True, regs=False)
++        if r is None:
++            return None
++        _, k_out, wr, rd = r[:4]
++        return k_out, max(wr | rd, default=-1)
++
++    for x, n in enumerate(nodes):
++        succ = [labels[g] for g in n.gotos] if n.kind != "label" else []
++        if not n.terminal:
++            succ.append(x + 1)
++        op, ret = (0, -1), False
++        if n.kind not in ("label", "pp"):
++            code = _strip(n.code)
++            ret = bool(re.search(r"\breturn\b", code))
++            subs, other = _calls(code)
++            if other:
++                subs = subs + [UNKNOWN]  # an indirect call, a runtime service
++            if subs:
++                if _LEFTOVER.search(code) or n.kind == "region":
++                    sh.why = "a call beside x87 code"
++                    return sh
++                op = tuple(subs)
++            elif n.kind == "region":
++                top = -1
++                for li in range(n.first, n.last + 1):
++                    e = step(_protect(lines[li])[0])
++                    if e is None or e[0] != 0:
++                        sh.why = "a push or pop in a block"
++                        return sh
++                    top = max(top, e[1])
++                op = (0, top)
++            else:
++                op = step(n.code)
++                if op is None:
++                    sh.why = "a statement not static"
++                    return sh
++            if _LEFTOVER.search(code):
++                sh.x87 = True
++        sh.nodes.append((succ, op, ret))
++    return sh
++
++
++def _walk(sh, effect_of, why=None):
++    """(need, net) of one shape given its callees' (x87_effect), or None."""
++    if sh.why:
++        return _no(why, sh.why)
++    nodes = sh.nodes
++    need, ret, blind = 0, set(), False
++    depth = [None] * len(nodes)
++    if nodes:
++        depth[0] = 0
++    work = [0] if nodes else []
++    while work:
++        x = work.pop()
++        succ, op, r = nodes[x]
++        k = depth[x]
++        if op and isinstance(op[0], str):
++            out = k
++            for c in op:
++                e = effect_of(c)
++                if e is UNKNOWN:
++                    if out != 0:
++                        return _no(why, "a call of unknown code with values on the stack")
++                    blind = True
++                    continue
++                if e is None:
++                    return _no(why, "a callee of unknown effect: " + c)
++                need = max(need, e[0] - out)
++                out += e[1]
++        else:
++            out = k + op[0]
++            if op[1] >= k:
++                need = max(need, op[1] - k + 1)  # st(i) of the caller's
++            need = max(need, -out)
++        if r:
++            ret.add(out)
++        for y in succ:
++            if y >= len(nodes):
++                ret.add(out)  # the fall-through out of the body
++                continue
++            if depth[y] is None:
++                depth[y] = out
++                work.append(y)
++            elif depth[y] != out:
++                return _no(why, "a join at two depths")
++    if blind and need:
++        # the caller's values were on the stack at the call (or what it left is read)
++        return _no(why, "a call of unknown code beside its caller's values")
++    if len(ret) > 1:
++        return _no(why, "returns at two depths")
++    r = ret.pop() if ret else 0
++    if not -8 <= r <= 8 or need > 8:
++        return _no(why, "deeper than the stack")
++    return (need, r)
++
++
++def _no(why, reason):
++    if why is not None:
++        why.append(reason)
++    return None
++
++
++def x87_effect(lines, effect_of, why=None):
++    """What one function as translate_function emits it does to the x87
++    stack it finds, on every path: (need, net), need the number of its
++    caller's slots it reads, writes or pops (st(0) .. st(need - 1) at its
++    entry), net the depth it leaves the stack at on every return, relative
++    to its entry (1 for a float result, -1 for a conversion that pops its
++    operand); or None when two paths join at different depths, a statement's
++    depth is not static, or a call's effect is not known. effect_of(name) is
++    that answer for a generated callee ((0, 0) for one that does not use the
++    x87 stack); a call to anything else is unknown. why, a list, gets the
++    reason for a None."""
++    return _walk(_shape(lines), effect_of, why)
++
++
++def _code(lines):
++    """A function's C text without comments, strings and preprocessor lines
++    (the memory model's macro definitions name the x87 stack themselves)."""
++    return _strip("\n".join(line for line in lines if not line.lstrip().startswith("#")))
++
++
++def _read(lines):
++    """(shape or None for a function that calls nothing and names no x87
++    state, has x87 arithmetic, stores an x87 value wide, its callees)"""
++    text = _code(lines)
++    moves = bool(_LEFTOVER.search(text) or any(_calls(text)))
++    return (_shape(lines) if moves else None, bool(_FP_PC.search(text)), bool(_WIDE_STORE.search(text)),
++            frozenset(_SUB.findall(text)))
++
++
++def relaxed_functions(functions, ret_too=False, map=None):
++    """{name: lines} of the generated functions -> (the names whose x87
++    arithmetic may drop the precision control's rounding, {name: (need,
++    net)} of every function whose effect is known: x87_effect).
++
++    A function that calls nothing and names no x87 state has the effect
++    (0, 0). The others are found from their callees up; then the functions
++    left over are assumed to leave the stack alone, (0, 0), and those whose
++    bodies do not given that are dropped until none is (the greatest
++    fixpoint: functions that call each other, where each call that returns
++    ran a path that leaves the stack alone by the same argument one level
++    deeper), and so on until nothing changes. A function is relaxed when it
++    needs none of its caller's slots, leaves the stack as it found it (or
++    one deeper, with ret_too), has x87 arithmetic and stores no x87 value as
++    a double or an 80-bit value. map(fn, items) -> [fn(item) ...] reads the
++    bodies (default: here)."""
++    order = list(functions)
++    read = (map or (lambda f, items: [f(i) for i in items]))(lambda n: _read(functions[n]), order)
++    info = dict(zip(order, read))
++    shapes = {n: i[0] for n, i in info.items() if i[0] is not None}
++    eff = {n: (0, 0) for n in functions if n not in shapes}
++    callers = {}
++    for n in shapes:
++        for c in info[n][3]:
++            callers.setdefault(c, set()).add(n)
++
++    def effect(c):
++        if c in eff:
++            return eff[c]
++        return None if c in functions else UNKNOWN
++
++    def upward(work):
++        while work:
++            n = work.pop()
++            if n in eff:
++                continue
++            e = _walk(shapes[n], effect)
++            if e is None:
++                continue
++            eff[n] = e
++            work.extend(c for c in sorted(callers.get(n, ())) if c in shapes and c not in eff)
++
++    upward(sorted(shapes))
++    while True:
++        cand = {n for n in shapes if n not in eff and not shapes[n].why}
++        assumed = lambda c: (0, 0) if c in cand else effect(c)
++        work = sorted(cand)
++        while work:
++            n = work.pop()
++            if n in cand and _walk(shapes[n], assumed) != (0, 0):
++                cand.discard(n)
++                work.extend(c for c in sorted(callers.get(n, ())) if c in cand)
++        if not cand:
++            break
++        for n in cand:
++            eff[n] = (0, 0)
++        upward(sorted({c for n in cand for c in callers.get(n, ()) if c in shapes and c not in eff}))
++    ok = ((0, 0), (0, 1)) if ret_too else ((0, 0),)
++    names = frozenset(n for n in shapes if eff.get(n) in ok and info[n][1] and not info[n][2])
++    return names, eff
++
++
++def relax(lines):
++    """A relaxed function's lines with each RECOMP_FP_PC(x) as (x): the x87
++    operation's result kept in double precision. Returns (lines, count)."""
++    out, count = [], 0
++    for line in lines:
++        if "RECOMP_FP_PC" not in line:
++            out.append(line)
++            continue
++        while True:
++            m = _FP_PC.search(line)
++            if not m:
++                break
++            close = _match_paren(line, m.end() - 1)
++            line = line[:m.start()] + "(" + line[m.end():close - 1] + ")" + line[close:]
++            count += 1
++        out.append(line)
++    return out, count
+-- 
+2.43.0
+

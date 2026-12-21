@@ -1,0 +1,560 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Tue, 3 Nov 2026 14:32:23 -0500
+Subject: [PATCH] disasm: --jobs decides the data-table pass's probes in worker
+ processes
+
+Most of a disassembly is _pass_data_ptr_targets: on Halo 67% of 242 s, in
+probes_as_callback_body's CFG decoding at each table word (27,110 probes
+over the pass's four runs). The pass is a loop whose state grows as it
+goes (the aliases it registers, the bodies it claims), but a probe reads
+that state only at its last step: whether the jumps that leave the CFG
+reach one of tail_targets. Everything before it reads the image, the
+decoded instructions and the jump tables, which the pass does not change.
+
+So the probe is split: _callback_body_verdict decodes and checks, and
+answers None (no tail targets can make this a callback body) or the jump
+targets that must all be tail targets and whether the CFG is closed
+without them; probes_as_callback_body applies tail_targets to that.
+The answer is the old one for every input (test_callback_cfg.py is
+unchanged and passes). hold_callback_verdicts finds the verdicts for the
+probes the loop starts with, and for the tail chains _probes_as_tail_body
+follows from them, in forked workers (tools/recomp/jobs.py's jobs_map);
+the loop then runs serially as before and takes a held verdict where there
+is one, computing and holding the rest. Verdicts are kept for the next
+run of the pass until linear_sweep, resync_jump_tables or decode_at
+changes what they read.
+
+The output does not depend on the job count: the loop, its order and its
+decisions are the serial run's; only where the decoding happens moves.
+test_jobs.py checks held verdicts against the probe for several tail
+target sets, and a data-table scene with one and three jobs. On Halo the
+disasm folder is byte-identical to a serial run's (but .disasm_cache.json,
+which holds a timestamp, the run's time and a hash of this source), and
+the stage takes 110 s on 24 cores instead of 242 s.
+
+--jobs N (-j): the default is $XBOXRECOMP_JOBS, else the CPUs the process
+may use; 1 runs serially. Needs fork; elsewhere the work runs serially.
+---
+ tools/disasm/__main__.py  |  11 ++++
+ tools/disasm/disasm.py    |   5 +-
+ tools/disasm/engine.py    | 135 ++++++++++++++++++++++++++++++--------
+ tools/disasm/functions.py |  83 +++++++++++++++++++----
+ tools/disasm/test_jobs.py |  70 ++++++++++++++++++++
+ 5 files changed, 263 insertions(+), 41 deletions(-)
+ create mode 100644 tools/disasm/test_jobs.py
+
+diff --git a/tools/disasm/__main__.py b/tools/disasm/__main__.py
+index 1f1af1f..62e27c4 100644
+--- a/tools/disasm/__main__.py
++++ b/tools/disasm/__main__.py
+@@ -94,12 +94,22 @@ def main():
+              "register constants equal to .text addresses (NFSU1). Off by "
+              "default.",
+     )
++    parser.add_argument(
++        "-j", "--jobs",
++        type=int,
++        default=None,
++        metavar="N",
++        help="Worker processes for the probes of the data-table pass (default: "
++             "$XBOXRECOMP_JOBS, else the CPU count; 1 runs serially). The output "
++             "is the same for any count",
++    )
+ 
+     args = parser.parse_args()
+ 
+     try:
+         # Derive the section layout from the XBE being analyzed.
+         from . import config
++        from ..recomp.jobs import default_jobs
+         config.configure_from_xbe(args.xbe_path)
+ 
+         extra = [s.strip() for s in args.extra_sections.split(",")] if args.extra_sections else []
+@@ -123,6 +133,7 @@ def main():
+             seed_functions=seed_funcs,
+             observed_seeds=observed,
+             skip_library_immediates=args.skip_library_immediates,
++            jobs=args.jobs if args.jobs is not None else default_jobs(),
+         )
+         success = disassembler.run()
+         sys.exit(0 if success else 1)
+diff --git a/tools/disasm/disasm.py b/tools/disasm/disasm.py
+index 748d2a0..1de685d 100644
+--- a/tools/disasm/disasm.py
++++ b/tools/disasm/disasm.py
+@@ -40,8 +40,10 @@ class Disassembler:
+                  extra_sections: Optional[list] = None,
+                  seed_functions: Optional[list] = None,
+                  observed_seeds: Optional[set] = None,
+-                 skip_library_immediates: bool = False):
++                 skip_library_immediates: bool = False,
++                 jobs: int = 1):
+         self.xbe_path = xbe_path
++        self.jobs = jobs
+         self.analysis_json = analysis_json
+         self.output_dir = output_dir or config.DEFAULT_OUTPUT_DIR
+         self.text_only = text_only
+@@ -134,6 +136,7 @@ class Disassembler:
+         if self.verbose:
+             print("\nPhase 3: Linear sweep disassembly...")
+         self.engine = DisasmEngine(self.image)
++        self.engine.jobs = self.jobs
+ 
+         total_insns = 0
+         for sec in sections:
+diff --git a/tools/disasm/engine.py b/tools/disasm/engine.py
+index dfb23d2..eacc8a3 100644
+--- a/tools/disasm/engine.py
++++ b/tools/disasm/engine.py
+@@ -137,6 +137,12 @@ class DisasmEngine:
+         # the dword table it feeds. disp -> addresses of the reads, so that
+         # index_table_length() can find the bound check in front of one.
+         self.byte_tables: Dict[int, List[int]] = {}
++        # probes_as_callback_body's verdicts while a pass holds them (see
++        # hold_callback_verdicts), and the worker processes that find them.
++        self._verdicts: Optional[Dict[tuple, Optional[tuple]]] = None
++        self._kept_verdicts = (None, {})  # (_version they were found at, verdicts)
++        self._version = 0
++        self.jobs = 1
+ 
+     def _classify_instruction(self, cs_insn: CsInsn) -> Instruction:
+         """Convert a Capstone instruction to our Instruction type."""
+@@ -240,6 +246,7 @@ class DisasmEngine:
+ 
+         Returns number of instructions decoded.
+         """
++        self._version += 1  # held verdicts read the instructions and tables
+         data = self.image.get_section_data(section)
+         if not data:
+             return 0
+@@ -315,6 +322,7 @@ class DisasmEngine:
+ 
+         Returns the number of tables resynced.
+         """
++        self._version += 1  # held verdicts read the instructions and tables
+         resynced = 0
+         for tbl in sorted(self._jt_candidates):
+             # XBEs mark .rdata and .data executable, so "points at an
+@@ -481,6 +489,7 @@ class DisasmEngine:
+ 
+         Returns the number of instructions newly decoded.
+         """
++        self._version += 1  # held verdicts read the instructions and tables
+         section = self.image.get_section_at_va(addr)
+         if section is None or not section.executable:
+             return 0
+@@ -695,12 +704,78 @@ class DisasmEngine:
+         once the caller proves every destination itself, in its own gap.
+         A switch arm outside the gap counts as an exit when it is in
+         tail_targets, whether or not escapes is given.
++        tail_targets is the one argument that changes while a pass runs, and
++        it is read last: _callback_body_verdict decodes and checks the rest,
++        and the proof holds when every jump that leaves the CFG reaches one
++        of tail_targets.
+         """
++        key = (addr, upper, lower, require_entry_frame, allow_indirect_tails)
++        verdicts = self._verdicts
++        if verdicts is not None and key in verdicts:
++            verdict = verdicts[key]
++        else:
++            verdict = self._callback_body_verdict(*key)
++            if verdicts is not None:
++                verdicts[key] = verdict
++        if verdict is None:
++            return False
++        arms, edges, closed = verdict
++        if any(t not in tail_targets for t in arms):
++            return False
++        for edge, tailable, escapable in edges:
++            if tailable and edge in tail_targets:
++                continue
++            if escapable and escapes is not None:
++                escapes.add(edge)
++                continue
++            return False
++        return closed or bool(edges)
++
++    def hold_callback_verdicts(self, keys=(), follow=None):
++        """Keep probes_as_callback_body's verdicts until release_callback_verdicts,
++        those for keys ((addr, upper, lower, require_entry_frame,
++        allow_indirect_tails)) found now, in self.jobs worker processes, and
++        for the keys follow(key) leads to from each (the probes a pass makes
++        next when one fails; a few steps). A verdict reads the decoded
++        instructions and the jump tables, so the ones held stay for the next
++        hold only while linear_sweep, resync_jump_tables and decode_at have
++        not run."""
++        from ..recomp.jobs import jobs_map
++        version, held = self._kept_verdicts
++        held = held if version == self._version else {}
++
++        def find(key):
++            out, seen = [], set()
++            while key is not None and key not in seen and len(out) < 8:
++                seen.add(key)
++                out.append((key, held[key] if key in held else self._callback_body_verdict(*key)))
++                key = follow(key) if follow is not None else None
++            return out
++
++        keys = sorted({k for k in keys if k not in held},
++                      key=lambda k: tuple((x is None, x) for x in k))
++        for found in jobs_map(self.jobs)(find, keys):
++            for key, verdict in found:
++                held.setdefault(key, verdict)
++        self._verdicts = held
++
++    def release_callback_verdicts(self):
++        self._kept_verdicts = (self._version, self._verdicts or {})
++        self._verdicts = None
++
++    def _callback_body_verdict(self, addr, upper, lower, require_entry_frame,
++                               allow_indirect_tails):
++        """None when no tail_targets can make the CFG at addr a callback body;
++        else (the table arms outside the gap, which must all be tail_targets;
++        the edges that leave the CFG, in order, as (target, tailable: a tail
++        when the target is in tail_targets, escapable: else an escape the
++        caller may prove); and whether it is closed without them: a return,
++        an exit or a loop)."""
+         from ..recomp.disasm import Disassembler
+ 
+         section = self.image.get_section_at_va(addr)
+         if section is None or not section.executable:
+-            return False
++            return None
+         data = self.image.get_section_data(section)
+         lower = addr if lower is None else max(lower, section.virtual_addr)
+         upper = min(upper, section.virtual_addr + len(data))
+@@ -716,7 +791,7 @@ class DisasmEngine:
+                 if (X86_REG_EFLAGS in insn.regs_read
+                         and (not insn.eflags or any(
+                             insn.eflags & flag("TEST", f) for f in pending))):
+-                    return False
++                    return None
+                 if X86_REG_EFLAGS in insn.regs_write:
+                     pending = {f for f in pending if insn.eflags and not any(
+                         insn.eflags & flag(kind, f)
+@@ -727,6 +802,7 @@ class DisasmEngine:
+         entries = {addr}
+         tables = {}
+         indirect_tails = set()
++        outside_arms = set()
+         while True:
+             decoded = decoder.disassemble_cfg(
+                 raw, lower, upper, entries,
+@@ -736,7 +812,7 @@ class DisasmEngine:
+                 if not insn.is_jump or insn.jump_target is not None:
+                     continue
+                 if not insn.operands:
+-                    return False
++                    return None
+                 op = insn.operands[0]
+                 if (allow_indirect_tails
+                         and (op.type != "mem" or not op.mem_index
+@@ -749,20 +825,20 @@ class DisasmEngine:
+                             and not (op.type == "reg" and any(
+                                 op.reg in other.regs_written
+                                 for other in decoded if other is not insn))):
+-                        return False
++                        return None
+                     indirect_tails.add(insn.address)
+                     continue
+                 if (op.type != "mem" or not op.mem_index or op.mem_base
+                         or op.mem_scale != 4 or op.mem_seg):
+-                    return False
++                    return None
+                 targets = self.jump_table_entries(op.mem_disp)
+                 # An arm outside the gap is fine when it is a proven entry: a
+                 # dispatcher whose arms are other functions (a two-instruction
+                 # `mov eax, [ecx+N]; jmp [eax*4+table]` method) exits into
+-                # them as a tail call does.
+-                if not targets or any(not lower <= t < upper
+-                                      and t not in tail_targets for t in targets):
+-                    return False
++                # them as a tail call does (tail_targets, read last).
++                if not targets:
++                    return None
++                outside_arms.update(t for t in targets if not lower <= t < upper)
+                 tables[insn.address] = targets
+                 arms.update(t for t in targets if lower <= t < upper)
+             if arms <= entries:
+@@ -775,9 +851,10 @@ class DisasmEngine:
+         branch_targets.update(arms)
+         end = lower
+         exits = backward = False
++        edges_out = []
+         for insn in decoded:
+             if insn.address < end or insn.end_address > upper:
+-                return False  # two reachable streams overlap
++                return None  # two reachable streams overlap
+             end = insn.end_address
+             # Same no-return shape as static callback recovery. A branch into
+             # the padding is a trap, not evidence that the call never returns.
+@@ -789,7 +866,7 @@ class DisasmEngine:
+                     or insn.mnemonic.split()[-1] in (
+                         "ud2", "ud0", "ud1", "retf", "in", "out",
+                         "insb", "insw", "insd", "outsb", "outsw", "outsd")):
+-                return False
++                return None
+             if insn.is_ret or insn.address in indirect_tails:
+                 exits = True
+                 continue
+@@ -798,25 +875,23 @@ class DisasmEngine:
+                 edges = ([insn.jump_target] if insn.jump_target is not None
+                          else tables.get(insn.address, []))
+                 if not edges:
+-                    return False
++                    return None
+             if not insn.is_jump:
+                 edges = [*edges, insn.end_address]
+             for edge in edges:
+                 if edge in starts:
+                     continue
+-                if edge in tail_targets and (edge == insn.jump_target
+-                                             or insn.address in tables):
+-                    exits = True  # preserve proven tails to existing bodies
+-                    continue
+-                # A direct jump or branch out of the gap to code nobody has
+-                # proven yet. The caller may prove that destination on its
+-                # own (escapes); until it does, this body is not closed.
+-                if (escapes is not None and edge == insn.jump_target
+-                        and not lower <= edge < upper):
+-                    escapes.add(edge)
+-                    exits = True
++                # Out of the CFG: a proven tail to an existing body (a direct
++                # target or a table arm in tail_targets), or a direct jump out
++                # of the gap the caller may prove itself (escapes). Which, is
++                # decided when tail_targets is read.
++                tailable = edge == insn.jump_target or insn.address in tables
++                escapable = (edge == insn.jump_target
++                             and not lower <= edge < upper)
++                if tailable or escapable:
++                    edges_out.append((edge, tailable, escapable))
+                     continue
+-                return False
++                return None
+             backward |= any(edge in starts and edge <= insn.address for edge in edges)
+         if require_entry_frame:
+             saved = {insn.op_str for insn in decoded if insn.mnemonic == "push"}
+@@ -825,23 +900,25 @@ class DisasmEngine:
+             # A callable shared body must supply its own saved registers. An
+             # epilogue suffix that consumes its owner's saves is not an entry.
+             if restored - saved:
+-                return False
++                return None
+             # Nor may it free a frame or stack it never built.
+             # shortcut: checks which instructions appear, not stack depth;
+             # walk the depth per path if a suffix ever frees more than it built.
+             esp = lambda insn, m: insn.mnemonic == m and insn.op_str.startswith("esp,")
+             if any(insn.mnemonic == "leave" for insn in decoded) and "ebp" not in saved:
+-                return False
++                return None
+             if (any(esp(insn, "add") for insn in decoded)
+                     and not any(insn.mnemonic in ("push", "enter") or esp(insn, "sub")
+                                 for insn in decoded)):
+-                return False
++                return None
+             if not (backward or restored or any(insn.is_ret for insn in decoded)
+                     or any(insn.mnemonic == "int3" and insn.address in call_ends
+                            for insn in decoded)
+                     or all("esp" not in insn.regs_written for insn in decoded)):
+-                return False
+-        return bool(decoded) and (exits or backward)
++                return None
++        if not decoded:
++            return None
++        return frozenset(outside_arms), tuple(edges_out), exits or backward
+ 
+     def _first_arm_after(self, table: int, site: int) -> Optional[int]:
+         """The lowest entry of a measured jump table that lies past `site`,
+diff --git a/tools/disasm/functions.py b/tools/disasm/functions.py
+index 9e37896..c13d3c2 100644
+--- a/tools/disasm/functions.py
++++ b/tools/disasm/functions.py
+@@ -874,6 +874,19 @@ class FunctionDetector:
+             proven.add(entry)
+             pending.extend(escapes - proven)
+         return target in proven
++    @staticmethod
++    def _tail_body_upper(entry, starts, sections):
++        """Where _probes_as_tail_body's gap at entry ends: its section's end or
++        the next of starts; None outside every section."""
++        section = next((sec for sec in sections if sec.virtual_addr <= entry
++                        < sec.virtual_addr + sec.virtual_size), None)
++        if section is None:
++            return None
++        upper = section.virtual_addr + section.virtual_size
++        index = bisect.bisect_right(starts, entry)
++        if index < len(starts):
++            upper = min(upper, starts[index])
++        return upper
+ 
+     def _probes_as_tail_body(self, target, starts, sections, *, entry_frame=False) -> bool:
+         """Prove a callback's direct tail dependencies in their bounded gaps."""
+@@ -885,14 +898,9 @@ class FunctionDetector:
+             if entry in proven:
+                 pending.pop()
+                 continue
+-            section = next((sec for sec in sections if sec.virtual_addr <= entry
+-                            < sec.virtual_addr + sec.virtual_size), None)
+-            if section is None:
++            upper = self._tail_body_upper(entry, starts, sections)
++            if upper is None:
+                 return False
+-            upper = section.virtual_addr + section.virtual_size
+-            index = bisect.bisect_right(starts, entry)
+-            if index < len(starts):
+-                upper = min(upper, starts[index])
+             if self.engine.probes_as_callback_body(
+                     entry, upper, tail_targets=proven,
+                     require_entry_frame=entry_frame and entry == target):
+@@ -1235,6 +1243,62 @@ class FunctionDetector:
+                 [entry], [(entry, alias_end)]))
+         claimed = self._callback_code
+         found = 0
++        # The loop's probes decode a CFG at each target, most of the pass's
++        # time, and only their last step reads what the loop changes (the tail
++        # targets: engine.probes_as_callback_body). The decoding and checking
++        # for the probes it starts with are done first, in engine.jobs
++        # processes; a probe it reaches later (a tail followed, a target
++        # claimed meanwhile) is made in the loop and kept the same way.
++        keys = []
++        for target in sorted(targets):
++            if target in self.functions or target in self._alias_entries:
++                continue
++            upper = self._tail_body_upper(target, starts, sections)
++            if target in claimed or inside_a_function(target):
++                if upper is not None:
++                    keys.append((target, upper, None, True, False))
++                continue
++            j = bisect.bisect_right(starts, target) - 1
++            if (j >= 0 and bounds[j][0] < target < bounds[j][1]) \
++                    or target not in self.engine.instructions \
++                    or self.engine.instructions[target].mnemonic.lower() in ("int3", "nop"):
++                continue
++            sec = self.image.get_section_at_va(target)
++            if sec is None and j < 0:
++                continue
++            i = bisect.bisect_right(starts, target)
++            end = section_end.get(sec.name if sec else "", target + 4)
++            if i < len(starts):
++                end = min(end, starts[i])
++            lower = bounds[j][1] if j >= 0 else sec.virtual_addr
++            keys.append((target, end, lower, False, False))
++            if upper is not None:
++                keys.append((target, upper, None, False, False))
++        def follow(key):
++            # _probes_as_tail_body's next probe when this one fails
++            entry, upper, lower, _, indirect = key
++            if lower is not None or indirect:
++                return None
++            tail = self.engine.block_tail_jump(entry, max_insns=upper - entry)
++            if tail is None:
++                return None
++            upper = self._tail_body_upper(tail, starts, sections)
++            return None if upper is None else (tail, upper, None, False, False)
++
++        self.engine.hold_callback_verdicts(keys, follow)
++        try:
++            found = self._data_ptr_aliases(targets, starts, sections, bounds, claimed,
++                                           inside_a_function, section_end, tails)
++        finally:
++            self.engine.release_callback_verdicts()
++        if found:
++            print(f"  {found} function address(es) found in data tables")
++        return found > 0
++
++    def _data_ptr_aliases(self, targets, starts, sections, bounds, claimed,
++                          inside_a_function, section_end, tails):
++        """_pass_data_ptr_targets' loop: the aliases it registers, counted."""
++        found = 0
+         for target in sorted(targets):
+             if target in self.functions or target in self._alias_entries:
+                 continue
+@@ -1315,10 +1379,7 @@ class FunctionDetector:
+             for address in reachable:
+                 claimed.update(range(address, self.engine.get_instruction(address).end_address))
+             found += 1
+-
+-        if found:
+-            print(f"  {found} function address(es) found in data tables")
+-        return found > 0
++        return found
+ 
+     def _pass_cond_branch_orphans(self, bodies, starts, reachable) -> bool:
+         """
+diff --git a/tools/disasm/test_jobs.py b/tools/disasm/test_jobs.py
+new file mode 100644
+index 0000000..aa9618e
+--- /dev/null
++++ b/tools/disasm/test_jobs.py
+@@ -0,0 +1,70 @@
++"""--jobs: the data-table pass's probes are decided in worker processes first,
++and the pass finds what a serial run finds."""
++import struct
++
++import pytest
++
++from tools.disasm.engine import DisasmEngine
++from tools.disasm.functions import FunctionDetector, Function
++from tools.disasm.labels import LabelManager
++from tools.disasm.loader import BinaryImage, SectionInfo
++from tools.disasm.test_returning_body_switch import BASE, _engine
++from tools.recomp import jobs as jobs_module
++
++
++@pytest.fixture(autouse=True)
++def small(monkeypatch):
++    monkeypatch.setattr(jobs_module, "_JOBS_MIN_ITEMS", 1)
++
++
++@pytest.mark.parametrize("body, tails", [
++    (b"\x40" * 32 + b"\xc3", ({BASE - 16}, set())),
++    (b"\x6a\x01\xe8\x00\x01\x00\x00\xe9" + struct.pack("<i", -28), ({BASE - 16}, set(), {BASE})),
++    (b"\x74\x02\xc3\x90\x0f", (set(),)),
++    (b"\x53\x85\xc0\x74\x0e\xc3".ljust(20, b"\xcc") + b"\xc3", ({BASE + 20}, set())),
++])
++def test_held_verdicts_answer_as_the_probe(body, tails):
++    engine, _ = _engine(body)
++    keys = [(BASE, BASE + len(body), None, frame, False) for frame in (False, True)]
++    want = {(k, frozenset(t)): engine.probes_as_callback_body(
++        k[0], k[1], k[2], tail_targets=t, require_entry_frame=k[3]) for k in keys for t in tails}
++    engine.jobs = 3
++    engine.hold_callback_verdicts(keys[:1])  # the other is found when asked
++    try:
++        for (k, t), answer in want.items():
++            assert engine.probes_as_callback_body(
++                k[0], k[1], k[2], tail_targets=t, require_entry_frame=k[3]) == answer
++    finally:
++        engine.release_callback_verdicts()
++
++
++def _table_scene(jobs):
++    """Table words into a gap, a shared body, a thunk chain and a suffix."""
++    body = bytearray(b"\xcc" * 600)
++    for off in (0, 32, 96):
++        body[off] = 0xc3
++    for source, target in ((16, 64), (64, 128)):
++        body[source:source + 5] = b"\xe9" + struct.pack("<i", target - source - 5)
++    body[128:449] = b"\x40" * 320 + b"\xc3"
++    body[460:466] = b"\x53\x85\xc0\x5b\x40\xc3"
++    body[480:520] = b"\x53" + b"\x40" * 37 + b"\x5b\xc3"
++    words = (BASE + 16, BASE + 461, BASE + 480, BASE + 481, BASE + 130, BASE + 600 - 4)
++    table = b"".join(struct.pack("<I", w) for w in words)
++    text = SectionInfo(".text", BASE, len(body), 0, len(body), False, True, "")
++    data = SectionInfo(".data", BASE + 0x1000, len(table), len(body), len(table), False, False, "")
++    image = BinaryImage("synthetic", bytes(body) + table, 0, 0x20000, BASE, 0, [text, data])
++    engine = DisasmEngine(image)
++    engine.jobs = jobs
++    engine.linear_sweep(text)
++    detector = FunctionDetector(engine, image, None, LabelManager())
++    for off in (0, 32, 96, 460):
++        detector.functions[BASE + off] = Function(BASE + off, BASE + off + 1, "known")
++    detector.functions[BASE + 460].end = BASE + 466
++    found = [detector._pass_data_ptr_targets([text]) for _ in range(2)]
++    return found, dict(detector._alias_entries), sorted(detector._callback_code)
++
++
++def test_data_table_pass_finds_what_a_serial_run_finds():
++    serial = _table_scene(1)
++    assert serial[1]
++    assert _table_scene(3) == serial

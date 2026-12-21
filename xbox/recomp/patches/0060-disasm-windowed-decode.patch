@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 5 Nov 2026 20:10:00 -0500
+Subject: [PATCH] disasm: decode a window at a time, so large executables
+ finish
+
+Burnout 3's default.xbe (2.8 MB of link-time-generated .text, 1.16M
+instructions) ran for over 22 minutes at about 1 GB and never finished.
+A profile of its first ten minutes put 441 s in capstone's disasm alone,
+called from the CC-boundary pass's callback probes through
+tools.recomp's Disassembler.disassemble_cfg.
+
+Cs.disasm with no count decodes the whole buffer before it yields the
+first instruction. Every caller here stops after a few instructions (a
+terminator, a rejoined stream, an instruction budget), but each paid for
+a decode to the end of what it was given: disassemble_cfg from each
+worklist entry to the end of the gap, decode_at and the sweep's restart
+after an undecodable byte to the end of the section. On a large section
+that is quadratic.
+
+_decode_run yields the same instructions as cs.disasm(data[offset:], va),
+decoding a window at a time (256 bytes, doubling to 64 KB). An
+instruction is yielded only when all its bytes are inside the window,
+since an x86 instruction's decode depends only on its own at most 15
+bytes; one that starts in the last 15 bytes is decoded again at the
+start of the next window. The run ends where capstone's would: the
+first undecodable instruction, or the end of the data. linear_sweep,
+decode_at, block_tail_jump, the straight-line probe and the callback
+probe's entry-frame check use it, and the callback probe's Disassembler
+gets a Cs wrapper (_WindowedCs) whose countless disasm does the same, so
+tools/recomp is not touched. The probe's Disassembler is also made once
+per engine, not per probe.
+
+Two smaller costs went with it: decode_at edits the sorted address list
+in place instead of dropping it (Burnout 3 sorted its 1.1M addresses 554
+times, 18 s), and get_section_data keeps each section's bytes instead of
+copying the section on every call (7 s).
+
+Nothing decided changes: test_decode_run.py checks the windowed decode
+against capstone's on random bytes and code-shaped runs, with windows
+down to 16 bytes, and the disasm folders of Halo, Jet Set Radio Future
+and Dead or Alive 3 are byte-identical to before (but
+.disasm_cache.json, which holds the run's time). Burnout 3's stage now
+takes about 3 minutes on 24 cores (23,765 functions, 1,159,431
+instructions), the same output with one job as with 24.
+---
+ tools/disasm/engine.py          | 107 +++++++++++++++++++++++++---
+ tools/disasm/loader.py          |  11 +++
+ tools/disasm/test_decode_run.py |  60 ++++++++++++++++
+ 3 files changed, 167 insertions(+), 11 deletions(-)
+ create mode 100644 tools/disasm/test_decode_run.py
+
+diff --git a/tools/disasm/engine.py b/tools/disasm/engine.py
+index eacc8a3b..2c644af3 100644
+--- a/tools/disasm/engine.py
++++ b/tools/disasm/engine.py
+@@ -102,6 +102,71 @@ def _file_end(section, data) -> int:
+     return section.virtual_addr + min(raw, len(data))
+ 
+ 
++# The longest x86 instruction.
++_MAX_INSN = 15
++
++
++def _decode_run(cs, data, offset: int, va: int, window: int = 256,
++                max_window: int = 1 << 16):
++    """The instructions `cs.disasm(data[offset:], va)` yields, decoded a
++    window at a time.
++
++    Capstone's disasm with no count decodes the whole buffer before it
++    yields the first instruction, so a caller that stops after a few
++    instructions still paid for the rest of the section (and held all of it
++    in memory): decode_at's realignment and the sweep's restart after an
++    undecodable byte each decoded to the section's end. On Burnout 3's 2.8 MB
++    .text that made the stage quadratic. Here each window is decoded on its
++    own, doubling up to `max_window`, and an instruction is yielded only when
++    all of its bytes are inside the window, so the stream is the same: an
++    x86 instruction's decode depends on its own at most 15 bytes. The run
++    ends where capstone's would, at the first undecodable instruction or at
++    the end of `data`.
++    """
++    n = len(data)
++    pos = offset
++    while pos < n:
++        end = min(n, pos + window)
++        # An instruction starting at or past `guard` may run past the window.
++        guard = end if end == n else end - _MAX_INSN
++        nxt = pos
++        cut = False
++        for insn in cs.disasm(data[pos:end], va + (pos - offset)):
++            at = insn.address - va + offset
++            if at >= guard:
++                cut = True
++                break
++            yield insn
++            nxt = at + insn.size
++        if cut:
++            pos = at
++        elif end == n or nxt < guard:
++            return              # capstone stopped where the whole run stops
++        else:
++            pos = nxt           # stopped in the guard: maybe only cut short
++        window = min(window * 2, max_window)
++
++
++class _WindowedCs:
++    """A Cs whose disasm with no count decodes a window at a time
++    (_decode_run), for tools.recomp's Disassembler: its disassemble_cfg
++    decodes from each worklist entry to the end of the range and stops at
++    the first terminator or rejoin, so on a long gap almost all of every
++    full decode was thrown away (Burnout 3: 440 s of the stage's first ten
++    minutes, in the CC-boundary pass's callback probes)."""
++
++    def __init__(self, cs):
++        self._cs = cs
++
++    def disasm(self, code, offset, count=0):
++        if count:
++            return self._cs.disasm(code, offset, count)
++        return _decode_run(self._cs, code, 0, offset)
++
++    def __getattr__(self, name):
++        return getattr(self._cs, name)
++
++
+ class DisasmEngine:
+     """
+     x86-32 disassembly engine backed by Capstone.
+@@ -114,6 +179,8 @@ class DisasmEngine:
+         self.image = image
+         self._cs = Cs(CS_ARCH_X86, CS_MODE_32)
+         self._cs.detail = True
++        # tools.recomp's decoder for the callback probes, made once.
++        self._cfg_decoder = None
+ 
+         # Instruction cache: address -> Instruction
+         self.instructions: Dict[int, Instruction] = {}
+@@ -259,11 +326,11 @@ class DisasmEngine:
+ 
+         while offset < total:
+             # Decode from current offset to end of section
+-            chunk = data[offset:]
+             chunk_va = va_start + offset
+             last_end_offset = offset
+ 
+-            for cs_insn in self._cs.disasm(chunk, chunk_va):
++            for cs_insn in _decode_run(self._cs, data, offset, chunk_va,
++                                       window=1 << 16):
+                 if cs_insn.address >= file_end:
+                     break  # the loader's zero fill finishes, never starts, code
+                 insn = self._classify_instruction(cs_insn)
+@@ -503,8 +570,9 @@ class DisasmEngine:
+             return 0
+ 
+         added = 0
++        new_addrs = []
+         overlaps = set()
+-        for cs_insn in self._cs.disasm(data[offset:], addr):
++        for cs_insn in _decode_run(self._cs, data, offset, addr):
+             if cs_insn.address >= file_end:
+                 break
+             if cs_insn.address != addr and cs_insn.address in self.instructions:
+@@ -519,6 +587,7 @@ class DisasmEngine:
+             if cs_insn.address not in self.instructions:
+                 self.instructions[cs_insn.address] = \
+                     self._classify_instruction(cs_insn)
++                new_addrs.append(cs_insn.address)
+                 added += 1
+             insn = self.instructions[cs_insn.address]
+             if insn.is_terminator:
+@@ -528,8 +597,19 @@ class DisasmEngine:
+ 
+         for old_addr in overlaps:
+             del self.instructions[old_addr]
+-        if added or overlaps:
+-            self._sorted_addrs = None
++        if (added or overlaps) and self._sorted_addrs is not None:
++            # Edit the sorted addresses in place: sorting all of them again
++            # after each realignment cost Burnout 3 18 s.
++            addrs = self._sorted_addrs
++            for old_addr in overlaps:
++                i = bisect.bisect_left(addrs, old_addr)
++                if i < len(addrs) and addrs[i] == old_addr:
++                    del addrs[i]
++            for new_addr in new_addrs:
++                if new_addr in self.instructions:
++                    i = bisect.bisect_left(addrs, new_addr)
++                    if i == len(addrs) or addrs[i] != new_addr:
++                        addrs.insert(i, new_addr)
+         return added
+ 
+     def block_tail_jump(self, addr: int, max_insns: int = 256):
+@@ -554,12 +634,13 @@ class DisasmEngine:
+         # Stay inside the section's file bytes: a long bound past the end of
+         # the image would otherwise read nothing at all.
+         data = self.image.get_section_data(section)
+-        data = data[addr - section.virtual_addr:][:max_insns * 8]
++        lo = addr - section.virtual_addr
++        data = data[lo:lo + max_insns * 8]
+         if not data:
+             return None
+ 
+         count = 0
+-        for decoded in self._cs.disasm(data, addr):
++        for decoded in _decode_run(self._cs, data, 0, addr):
+             count += 1
+             if count > max_insns:
+                 return None
+@@ -640,7 +721,7 @@ class DisasmEngine:
+             limit = resume + len(data)
+             start = resume
+             resume = None
+-            for decoded in self._cs.disasm(data, start):
++            for decoded in _decode_run(self._cs, data, 0, start):
+                 count += 1
+                 mnemonic = decoded.mnemonic.lower()
+                 if mnemonic == "int3":
+@@ -787,7 +868,7 @@ class DisasmEngine:
+             # writer defines only its own flags: inc and dec leave CF.
+             pending = {"AF", "CF", "OF", "PF", "SF", "ZF"}
+             flag = lambda kind, name: getattr(x86_const, f"X86_EFLAGS_{kind}_{name}")
+-            for insn in self._cs.disasm(raw[addr - lower:], addr):
++            for insn in _decode_run(self._cs, raw, addr - lower, addr):
+                 if (X86_REG_EFLAGS in insn.regs_read
+                         and (not insn.eflags or any(
+                             insn.eflags & flag("TEST", f) for f in pending))):
+@@ -798,7 +879,10 @@ class DisasmEngine:
+                         for kind in ("MODIFY", "SET", "RESET", "UNDEFINED"))}
+                 if not pending or insn.mnemonic in ("call", "jmp", "ret", "retn"):
+                     break
+-        decoder = Disassembler()
++        decoder = getattr(self, "_cfg_decoder", None)
++        if decoder is None:
++            decoder = self._cfg_decoder = Disassembler()
++            decoder._cs = _WindowedCs(decoder._cs)
+         entries = {addr}
+         tables = {}
+         indirect_tails = set()
+@@ -1189,7 +1273,8 @@ class DisasmEngine:
+                 offset = addr - section.virtual_addr
+                 if offset < 0 or offset >= len(data):
+                     return False
+-                decoded = next(self._cs.disasm(data[offset:], addr, count=1),
++                decoded = next(self._cs.disasm(data[offset:offset + _MAX_INSN],
++                                               addr, count=1),
+                                None)
+                 if decoded is None:
+                     return False  # undecodable: not code
+diff --git a/tools/disasm/loader.py b/tools/disasm/loader.py
+index aa3e9c26..c1802072 100644
+--- a/tools/disasm/loader.py
++++ b/tools/disasm/loader.py
+@@ -142,12 +142,23 @@ class BinaryImage:
+         that starts in the file bytes (an x86 instruction is at most 15
+         bytes); more would hand the sweeps zeros to decode as code.
+         """
++        # Kept per section layout: the passes ask for a section's bytes
++        # thousands of times, and each copy of a 3 MB .text costs (Burnout 3:
++        # 7 s). The bytes are immutable, so every caller can share them.
++        key = (section.raw_addr, section.raw_size, section.virtual_size,
++               bool(section.executable))
++        cache = self.__dict__.setdefault("_section_data", {})
++        hit = cache.get(key)
++        if hit is not None and hit[0] is self.raw_data:
++            return hit[1]
+         data = self.raw_data[section.raw_addr:section.raw_addr + section.raw_size]
+         # A BSS-only section (no file bytes) has nothing to finish.
+         if (section.executable and section.raw_size > 0
+                 and section.virtual_size > section.raw_size):
+             data += bytes(min(section.virtual_size - section.raw_size,
+                               MAX_INSN_LEN - 1))
++        if isinstance(data, bytes):
++            cache[key] = (self.raw_data, data)
+         return data
+ 
+     def get_kernel_import_at_thunk(self, thunk_addr: int) -> Optional[KernelImport]:
+diff --git a/tools/disasm/test_decode_run.py b/tools/disasm/test_decode_run.py
+new file mode 100644
+index 00000000..3bc384ac
+--- /dev/null
++++ b/tools/disasm/test_decode_run.py
+@@ -0,0 +1,60 @@
++"""The windowed decode yields what capstone's whole-buffer decode yields."""
++
++import random
++import unittest
++
++from capstone import Cs, CS_ARCH_X86, CS_MODE_32
++
++from .engine import _decode_run, _WindowedCs
++
++
++def _stream(insns):
++    return [(i.address, i.size, i.mnemonic, i.op_str, bytes(i.bytes)) for i in insns]
++
++
++class DecodeRunTest(unittest.TestCase):
++    def setUp(self):
++        self.cs = Cs(CS_ARCH_X86, CS_MODE_32)
++        self.cs.detail = True
++
++    def check(self, data, offset, va, **kw):
++        whole = _stream(self.cs.disasm(data[offset:], va))
++        self.assertEqual(_stream(_decode_run(self.cs, data, offset, va, **kw)), whole)
++
++    def test_random_bytes(self):
++        # Random bytes stop at an undecodable instruction somewhere; code-like
++        # runs (mostly short opcodes) run long and cross many windows.
++        rng = random.Random(1)
++        for n in range(200):
++            if n % 2:
++                data = bytes(rng.randrange(256) for _ in range(rng.randrange(1, 3000)))
++            else:
++                ops = [b"\x55", b"\x8b\xec", b"\x90", b"\x50", b"\x89\x45\xfc",
++                       b"\x8d\xa4\x24\x00\x00\x00\x00", b"\xe8\x10\x00\x00\x00",
++                       b"\x66\x0f\x6f\x84\x24\x00\x01\x00\x00",
++                       b"\x26\x66\x67\xf3\x0f\x10\x84\x24\x00\x01\x00\x00\x00"]
++                data = b"".join(rng.choice(ops) for _ in range(rng.randrange(1, 900)))
++                if n % 4 == 0:
++                    data += b"\x0f\x0b\xff\xff"
++            offset = rng.randrange(len(data))
++            self.check(data, offset, 0x11000 + offset, window=rng.choice((16, 17, 31, 256)),
++                       max_window=rng.choice((64, 1024, 1 << 16)))
++
++    def test_cut_instruction_at_the_end(self):
++        # The buffer ends inside an instruction: the decode stops before it.
++        data = b"\x90" * 300 + b"\xb8\x01\x02"
++        self.check(data, 0, 0x1000)
++        self.check(data, 290, 0x1000 + 290, window=16)
++
++    def test_windowed_cs(self):
++        data = b"\x55\x8b\xec" * 200 + b"\xc3"
++        wrapped = _WindowedCs(self.cs)
++        self.assertEqual(_stream(wrapped.disasm(data, 0x2000)),
++                         _stream(self.cs.disasm(data, 0x2000)))
++        self.assertEqual(_stream(wrapped.disasm(data, 0x2000, count=2)),
++                         _stream(self.cs.disasm(data, 0x2000, count=2)))
++        self.assertTrue(wrapped.detail)
++
++
++if __name__ == "__main__":
++    unittest.main()

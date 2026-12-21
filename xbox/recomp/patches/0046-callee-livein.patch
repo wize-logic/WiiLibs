@@ -1,0 +1,755 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 2 Nov 2026 09:45:29 -0500
+Subject: [PATCH] recomp: --callee-livein writes back before a call only what
+ the callee may read
+
+With --callee-regs a direct call writes back every register the callee may
+touch (touched.py names a register, not a read of it), and with an unknown
+callee every register the caller changed. MSVC's code makes most of those
+stores dead: eax holds the value a function returns and is written before
+the callee reads it, ecx and edx are scratch, and a caller computing an
+argument in eax and pushing it writes eax back before every call although
+the callee overwrites it first.
+
+livein.py reads the C text translate_function produces, as touched.py does,
+for the six integer registers (esp is always read: the call pushes on it).
+Each body becomes a list of steps over x87_locals' statement nodes: the
+registers a statement reads, the register a plain assignment or a pop
+writes, a call to a generated function by name (its summary), any other
+call (it may read every register and writes none), the gotos and returns.
+A conditional or loop construct is one step that reads every register it
+names, and what the functions it calls read, and writes none. Over the
+whole program, a greatest fixpoint gives what each function writes on every
+path to a return, and with it a least fixpoint what it may read before
+writing. A register the callee writes on every path and never reads first
+is not written back before a plain direct call to it (x87_locals: the
+node's skip set, for a call to a callee touched.py knows and for one it
+does not); the caller loads it after the call as before, which is the
+callee's value on every path.
+
+What it assumes beyond touched.py: a function left by longjmp or an
+exception leaves nothing its caller's code reads in the caller-saved
+registers, and nothing but guest code reads a running thread's register
+globals (a crash report taken inside the callee may show an older value).
+
+test_livein.py lifts small functions (a write first, a read first, a write
+on one path only, a callee writing for its caller, a saved register, an
+unknown call, recursion), looks at the summaries and at the writeback before
+the call, and compiles and runs six programs with the memory model and with
+the registers in locals with and without the pass.
+---
+ tools/recomp/__main__.py    |   5 +
+ tools/recomp/livein.py      | 319 ++++++++++++++++++++++++++++++++++++
+ tools/recomp/test_livein.py | 196 ++++++++++++++++++++++
+ tools/recomp/translator.py  |  15 +-
+ tools/recomp/x87_locals.py  |  25 ++-
+ 5 files changed, 550 insertions(+), 10 deletions(-)
+ create mode 100644 tools/recomp/livein.py
+ create mode 100644 tools/recomp/test_livein.py
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+index b914e58..f8fa3b6 100644
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -356,6 +356,10 @@ def main():
+                         help="With --stack-locals: a slot pushes and pops reach (a saved register) "
+                              "may be kept in a local too; the push and the pop move esp only "
+                              "(stack_locals.Frames)")
++    parser.add_argument("--callee-livein", action="store_true",
++                        help="With --reg-locals and --keep-preserved: before a direct call, the registers "
++                             "the callee (with all it calls) writes on every path before it reads them "
++                             "are not written back (livein.py)")
+     parser.add_argument("--ret-unread", action="store_true",
+                         help="With --stack-locals: a direct call to a function that neither reads "
+                              "nor writes its return address, nor does anything it calls, moves "
+@@ -455,6 +459,7 @@ def main():
+     translator.translator.stack_alloca = args.stack_alloca
+     translator.translator.stack_saves = args.stack_saves
+     translator.translator.ret_unread = args.ret_unread
++    translator.translator.callee_livein = args.callee_livein
+     translator.translator.mem_disp = args.mem_disp
+     translator.translator.stack_disp = args.stack_disp
+ 
+diff --git a/tools/recomp/livein.py b/tools/recomp/livein.py
+new file mode 100644
+index 0000000..53b9112
+--- /dev/null
++++ b/tools/recomp/livein.py
+@@ -0,0 +1,319 @@
++"""
++Which integer registers a generated function reads before it writes them, and
++which it writes on every path to its return, with all it calls.
++
++With --reg-locals a function keeps the guest registers in C locals and, before
++a call, writes back every one it changed that the callee may touch
++(touched.py): the callee reads its registers from their globals. A callee that
++writes a register on every path before it reads it, and whose callees do the
++same, never reads what was there: the store before the call is dead, and the
++caller loads the callee's value after the call as before (--callee-livein).
++MSVC's code is full of these: eax holds a return value, ecx and edx are
++scratch, and a caller computing an argument in eax writes it back before every
++call although the callee overwrites it first.
++
++This pass reads the C text translate_function produces, as touched.py does,
++for the six integer registers eax, ecx, edx, ebx, esi and edi (esp is always
++read: the call pushes on it). Each body is a list of steps: the registers a
++statement reads (every name of one, in a plain assignment to a register its
++right-hand side only), the register a plain assignment or a pop writes, a
++call to a generated function by name (its own summary), any other call (it
++may read every register, and writes none), a goto, a return. A conditional or
++loop construct, or a block with a condition, is one step that reads every
++register it names (and what the functions it calls read) and writes none,
++with its gotos and returns as ways out. A body this pass cannot split into
++statements (a label inside a conditional, a goto to a label of another form,
++a register whose address is taken) may read every register and writes none.
++
++Two fixpoints over the whole program: what each function writes on every
++path to a return (the greatest: a function that calls itself writes what its
++other paths write), then with those what it reads first (the least). Both
++are what the memory model computes: for a register the callee does not read
++first and writes on every path, the global after the call is the callee's,
++whatever the caller left there.
++
++What it assumes beyond what touched.py assumes: a guest function left by
++something other than its return (longjmp, an exception) leaves its caller's
++caller-saved registers as nothing the code after it reads (the calling
++convention), and nothing but guest code reads a guest thread's register
++globals while it runs (a crash report or a freeze watch may show an older
++value for one of these registers).
++"""
++
++import re
++
++from .touched import _PURE, _PURE_PREFIX
++from .x87_locals import (_NotLocal, _items, _nodes, _function_bounds, _protect, _unary_amp_reg, _GOTO,
++                         _CALLISH)
++
++REGS = ("eax", "ecx", "edx", "ebx", "esi", "edi")
++_BIT = {r: 1 << i for i, r in enumerate(REGS)}
++ALL = (1 << len(REGS)) - 1
++
++_TOKEN = re.compile(r"\b(?:g_)?(eax|ecx|edx|ebx|esi|edi)\b")
++_ASSIGN = re.compile(r"(?:g_)?(eax|ecx|edx|ebx|esi|edi)\s*(=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=)(?!=)(.*)", re.S)
++_INCDEC = re.compile(r"(?:\+\+|--)\s*(?:g_)?(eax|ecx|edx|ebx|esi|edi)|(?:g_)?(eax|ecx|edx|ebx|esi|edi)\s*(?:\+\+|--)")
++_POP = re.compile(r"POP32\(\s*(?:g_)?esp\s*,\s*(?:g_)?(eax|ecx|edx|ebx|esi|edi)\s*\)")
++_ABI_CALL = re.compile(r"\bRECOMP_ABI_CALL\(\s*0x[0-9A-Fa-f]+u?\s*,\s*(\w+)\s*\)")
++_MEM_FORM = re.compile(r"(S?MEM(8|16|32|64|F|D)|MEM[FD]_SET)_(D|SP)")
++_IF_GOTO = re.compile(r"if\s*\(.*\)\s*goto\s+(\w+)", re.S)
++
++
++def _mask(text):
++    m = 0
++    for t in _TOKEN.finditer(text):
++        m |= _BIT[t.group(1)]
++    return m
++
++
++def _calls(text, names):
++    """(the generated functions text calls by name, whether it calls anything else)"""
++    known, other = [], False
++    for m in _ABI_CALL.finditer(text):
++        known.append(m.group(1))
++    for m in _CALLISH.finditer(text):
++        name = m.group(1)
++        if name == "RECOMP_ABI_CALL" or name in _PURE or name.startswith(_PURE_PREFIX) or _MEM_FORM.fullmatch(name):
++            continue
++        if name in names:
++            known.append(name)
++        else:
++            other = True
++    return known, other
++
++
++class _Unsplit(Exception):
++    pass
++
++
++def _opaque(text, names, gotos):
++    known, other = _calls(text, names)
++    return ("opaque", _mask(text), tuple(known), other, tuple(gotos), bool(re.search(r"\breturn\b", text)))
++
++
++def _stmt(t, names, out):
++    """The steps of one statement without braces."""
++    t = t.strip()
++    if not t or t == "(void)0":
++        return
++    m = re.fullmatch(r"goto\s+(\w+)", t)
++    if m:
++        out.append(("br", m.group(1), False))
++        return
++    if t == "return":
++        out.append(("exit",))
++        return
++    m = _IF_GOTO.fullmatch(t)
++    if m and not _calls(t, names)[0] and not _calls(t, names)[1]:
++        out.append(("use", _mask(t[:m.start(1)])))
++        out.append(("br", m.group(1), True))
++        return
++    if re.match(r"(if|for|while|do|switch|else)\b", t) or re.search(r"\b(goto|return)\b", t):
++        out.append(_opaque(t, names, _GOTO.findall(t)))
++        return
++    pm = _POP.fullmatch(t)
++    if pm:
++        out.append(("def", _BIT[pm.group(1)]))
++        return
++    am = _ASSIGN.fullmatch(t)
++    rhs = am.group(3) if am else t
++    use = _mask(rhs)
++    if am and am.group(2) != "=":
++        use |= _BIT[am.group(1)]
++    use |= _mask(" ".join(a or b for a, b in _INCDEC.findall(t)))
++    if use:
++        out.append(("use", use))
++    known, other = _calls(rhs, names)
++    for k in known:
++        out.append(("call", k))
++    if other:
++        out.append(("any",))
++    if am:
++        out.append(("def", _BIT[am.group(1)]))
++    for a, b in _INCDEC.findall(t):
++        out.append(("def", _BIT[a or b]))
++
++
++def _block(code, names, out):
++    for item in _items(code):
++        if item[0] == "stmt":
++            _stmt(item[1], names, out)
++        elif item[0] == "block" and item[1] == "":
++            _block(item[2], names, out)
++        elif item[0] == "block":
++            text = item[1] + " { " + item[2] + " }"
++            out.append(_opaque(text, names, _GOTO.findall(text)))
++        elif item[1] and re.match(r"(if|else|for|while|do|switch|case|default)\b", item[1]):
++            raise _Unsplit()  # a construct opened or closed on another line
++        else:
++            _stmt(item[1], names, out)  # a bare brace (a scope) opened or closed on another line
++
++
++def _steps(lines, names):
++    """One body as steps, or None: it may read every register and writes none."""
++    bounds = _function_bounds(lines)
++    if bounds is None:
++        return None
++    lo, hi = bounds
++    try:
++        nodes = _nodes(lines, lo, hi)
++    except _NotLocal:
++        return None
++    out = []
++    try:
++        for n in nodes:
++            if n.kind == "label":
++                out.append(("label", n.label))
++            elif n.kind == "pp":
++                continue
++            else:
++                code = n.code if n.kind == "region" else _protect(lines[n.first])[0]
++                if _unary_amp_reg(code):
++                    return None
++                if n.kind == "region":
++                    out.append(_opaque(code, names, n.gotos))
++                else:
++                    _block(code, names, out)
++    except (_Unsplit, _NotLocal):
++        return None
++    labels = {s[1]: i for i, s in enumerate(out) if s[0] == "label"}
++    for s in out:
++        if s[0] == "br" and s[1] not in labels:
++            return None
++        if s[0] == "opaque" and any(g not in labels for g in s[4]):
++            return None
++    return out, labels
++
++
++def _succ(steps, labels, i):
++    s = steps[i]
++    nxt = [i + 1] if i + 1 < len(steps) else [-1]  # -1: off the end, a return
++    if s[0] == "exit":
++        return []
++    if s[0] == "br":
++        return ([labels[s[1]]] + nxt) if s[2] else [labels[s[1]]]
++    if s[0] == "opaque":
++        return nxt + [labels[g] for g in s[4]]
++    return nxt
++
++
++def _must_write(steps, labels, mw):
++    """The registers every path from the entry to a return writes."""
++    n = len(steps)
++    if not n:
++        return 0
++    din = [ALL] * n
++    din[0] = 0
++    exits = ALL
++    work = [0]
++    seen = {0}
++    while work:
++        i = work.pop()
++        d = din[i]
++        s = steps[i]
++        if s[0] == "def":
++            d |= s[1]
++        elif s[0] == "call":
++            d |= mw.get(s[1], 0)
++        if s[0] == "exit" or (s[0] == "opaque" and s[5]):
++            exits &= d
++        for j in _succ(steps, labels, i):
++            if j < 0:
++                exits &= d
++                continue
++            nd = din[j] & d if j in seen else d
++            if j not in seen or nd != din[j]:
++                seen.add(j)
++                din[j] = nd
++                work.append(j)
++    return exits
++
++
++def _live_in(steps, labels, mw, li):
++    """The registers some path from the entry reads before it writes them."""
++    n = len(steps)
++    if not n:
++        return 0
++    succ = [_succ(steps, labels, i) for i in range(n)]
++    lin = [0] * n
++    changed = True
++    while changed:
++        changed = False
++        for i in range(n - 1, -1, -1):
++            s = steps[i]
++            out = 0
++            for j in succ[i]:
++                if j >= 0:
++                    out |= lin[j]
++            k = s[0]
++            if k == "use":
++                v = out | s[1]
++            elif k == "def":
++                v = out & ~s[1]
++            elif k == "call":
++                v = li.get(s[1], ALL) | (out & ~mw.get(s[1], 0))
++            elif k == "any":
++                v = ALL
++            elif k == "opaque":
++                v = out | s[1] | (ALL if s[3] else 0)
++                for c in s[2]:
++                    v |= li.get(c, ALL)
++            elif k == "br" and s[2]:
++                v = out
++            else:
++                v = out
++            if v != lin[i]:
++                lin[i] = v
++                changed = True
++    return lin[0]
++
++
++def analyse(functions):
++    """functions: {C name: lines of the function as translate_function makes
++    them}. Returns {C name: (the register globals it may read before writing
++    them, those it writes on every path to a return)}, with all it calls."""
++    names = set(functions)
++    steps = {}
++    for name, lines in functions.items():
++        s = _steps(lines, names)
++        if s is not None:
++            steps[name] = s
++    callers = {}
++    for name, (st, _) in steps.items():
++        for s in st:
++            for c in ((s[1],) if s[0] == "call" else s[2] if s[0] == "opaque" else ()):
++                callers.setdefault(c, set()).add(name)
++    # what each writes on every path: the greatest fixpoint, from "everything"
++    mw = {n: ALL for n in steps}
++    work = set(steps)
++    while work:
++        n = work.pop()
++        v = _must_write(steps[n][0], steps[n][1], mw)
++        if v != mw[n]:
++            mw[n] = v
++            work |= callers.get(n, set()) & set(steps)
++    # what each reads first: the least fixpoint, with those
++    li = {n: 0 for n in steps}
++    work = set(steps)
++    while work:
++        n = work.pop()
++        v = _live_in(steps[n][0], steps[n][1], mw, li)
++        if v != li[n]:
++            li[n] = v
++            work |= callers.get(n, set()) & set(steps)
++
++    def regs(m):
++        return frozenset("g_" + r for r in REGS if m & _BIT[r])
++    return {n: (regs(li[n]), regs(mw[n])) for n in steps}
++
++
++def unread(functions):
++    """{C name: the register globals it writes on every path to a return and
++    never reads before (analyse)}: a caller need not write them back before a
++    call to it. Functions with none are left out."""
++    out = {}
++    for n, (reads, writes) in analyse(functions).items():
++        u = writes - reads
++        if u:
++            out[n] = u
++    return out
+diff --git a/tools/recomp/test_livein.py b/tools/recomp/test_livein.py
+new file mode 100644
+index 0000000..586713e
+--- /dev/null
++++ b/tools/recomp/test_livein.py
+@@ -0,0 +1,196 @@
++"""
++--callee-livein: before a plain direct call, the registers the callee (with
++all it calls) writes on every path before it reads them are not written back
++(livein.py, x87_locals).
++
++These checks lift small x86 functions (test_preserve's harness), look at what
++the pass finds and at the text, and compile and run each case with the
++memory model and with the registers in locals with and without the pass
++(test_stack_locals' harness).
++"""
++
++import os
++import shutil
++import sys
++import tempfile
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import livein, preserve, touched  # noqa: E402
++from tools.recomp.x87_locals import localise_x87  # noqa: E402
++from tools.recomp.translator import FP_STACK_MACROS, FP_STACK_UNDEFS  # noqa: E402
++from tools.recomp.test_preserve import _lift  # noqa: E402
++from tools.recomp.test_stack_locals import _compile_run  # noqa: E402
++
++
++def _h(s):
++    return bytes.fromhex(s.replace(" ", ""))
++
++
++def _call(i):
++    return ("call", i)
++
++
++RET, RET_4 = _h("C3"), _h("C20400")
++MOV_EAX_7 = _h("B807000000")          # mov eax, 7
++MOV_EDX_5 = _h("BA05000000")          # mov edx, 5
++MOV_ECX_9 = _h("B909000000")          # mov ecx, 9
++LD_EAX_ARG = _h("8B442404")           # mov eax, [esp+4]
++ADD_EAX_1 = _h("83C001")              # add eax, 1
++ADD_ECX_EDX = _h("03CA")              # add ecx, edx
++MOV_EAX_ECX = _h("8BC1")              # mov eax, ecx
++TEST_ECX = _h("85C9")                 # test ecx, ecx
++ST_EAX = _h("A300200000")             # mov [0x2000], eax
++ST_EDX = _h("89150420 0000")          # mov [0x2004], edx
++PUSH_ESI, POP_ESI, PUSH_EAX = _h("56"), _h("5E"), _h("50")
++MOV_ESI_EAX = _h("8BF0")              # mov esi, eax
++ADD_ESP_4 = _h("83C404")
++ICALL_ECX = _h("FFD1")                # call ecx
++XOR_EDX = _h("33D2")                  # xor edx, edx (reads edx in the lifter's terms: no write-first)
++
++
++def _je(n):
++    return bytes([0x74, n])
++
++
++def _names_lines(funcs):
++    t, pend, names = _lift(funcs)
++    return t, pend, names, {names[i]: p.lines for i, p in pend.items()}
++
++
++def _an(funcs):
++    _, _, names, lines = _names_lines(funcs)
++    a = livein.analyse(lines)
++    return names, a
++
++
++def _g(*rs):
++    return frozenset("g_" + r for r in rs)
++
++
++def test_a_leaf_that_writes_eax_first():
++    names, a = _an([[MOV_EAX_7, RET]])
++    reads, writes = a[names[0]]
++    assert _g("eax") <= writes and "g_eax" not in reads, a
++
++
++def test_a_leaf_that_reads_eax_first():
++    names, a = _an([[ADD_EAX_1, RET]])
++    reads, writes = a[names[0]]
++    assert "g_eax" in reads, a
++
++
++def test_a_write_on_one_path_only_is_no_write():
++    # test ecx,ecx; je +5; mov eax,7; ret
++    names, a = _an([[TEST_ECX, _je(5), MOV_EAX_7, RET]])
++    reads, writes = a[names[0]]
++    assert "g_ecx" in reads and "g_eax" not in writes and "g_eax" not in reads, a
++
++
++def test_a_callee_writes_for_its_caller():
++    # f0: mov edx,5; call f1; ret. f1: mov eax,7; add ecx,edx; ret
++    names, a = _an([[MOV_EDX_5, _call(1), RET], [MOV_EAX_7, ADD_ECX_EDX, RET]])
++    r0, w0 = a[names[0]]
++    r1, w1 = a[names[1]]
++    assert _g("eax", "ecx") <= w1 and _g("ecx", "edx") <= r1, a
++    assert _g("eax", "ecx", "edx") <= w0 and "g_edx" not in r0 and "g_eax" not in r0 and "g_ecx" in r0, a
++
++
++def test_a_saved_register_is_read():
++    # push esi; mov esi,eax; mov [0x2000],eax; pop esi; ret
++    names, a = _an([[PUSH_ESI, MOV_ESI_EAX, ST_EAX, POP_ESI, RET]])
++    reads, writes = a[names[0]]
++    assert "g_esi" in reads and "g_eax" in reads, a
++
++
++def test_an_unknown_call_reads_everything_not_yet_written():
++    # mov eax,7; call ecx; ret: eax written before the indirect call, ecx read by it, the rest read
++    names, a = _an([[MOV_EAX_7, ICALL_ECX, RET]])
++    reads, writes = a[names[0]]
++    assert "g_eax" not in reads and "g_eax" in writes and _g("ecx", "edx", "ebx", "esi", "edi") <= reads, a
++
++
++def test_recursion_settles():
++    # f0: test ecx,ecx; je +5 (the ret); call f0; ret... with mov eax,7 first: eax written on every path
++    rec = [MOV_EAX_7, TEST_ECX, _je(5), _call(0), RET]
++    names, a = _an([rec])
++    reads, writes = a[names[0]]
++    assert "g_eax" in writes and "g_eax" not in reads and "g_ecx" in reads, a
++
++
++def test_unread_leaves_out_what_is_read():
++    _, _, names, lines = _names_lines([[MOV_EAX_7, ADD_ECX_EDX, RET]])
++    u = livein.unread(lines)
++    assert u[names[0]] == _g("eax"), u
++
++
++# ------------------------------------------------------------ the writeback
++
++def _finish(funcs, on):
++    t, pend, names, lines = _names_lines(funcs)
++    kept = preserve.preserved_by_name(preserve.analyse(lines))
++    tt = touched.analyse(lines)
++    u = livein.unread(lines) if on else None
++    out = {}
++    for i, n in enumerate(names):
++        x, why = localise_x87(pend[i].lines, FP_STACK_MACROS, FP_STACK_UNDEFS, x87=True, regs=True, kept=kept,
++                              touched=tt, unread=u)
++        out[n] = x if why is None else pend[i].lines
++    return pend, names, out
++
++
++# a caller with eax, ecx and edx changed before a call (an argument pushed from eax)
++CALLER = [MOV_EAX_7, MOV_ECX_9, MOV_EDX_5, PUSH_EAX, _call(1), ADD_ESP_4, ST_EAX, ST_EDX, RET]
++
++
++def test_a_register_the_callee_writes_first_is_not_written_back():
++    # the callee writes eax first and reads ecx and edx
++    funcs = [CALLER, [MOV_EAX_ECX, ADD_ECX_EDX, RET_4]]
++    _, names, off = _finish(funcs, False)
++    _, _, on = _finish(funcs, True)
++    a, b = "\n".join(off[names[0]]), "\n".join(on[names[0]])
++    assert "g_eax = _r_eax;" in a, a
++    i = b.index("RECOMP_ABI_CALL")
++    before = b[b.rindex("\n", 0, b.rindex("\n", 0, i)):i]
++    assert "g_eax = _r_eax;" not in before and "g_ecx = _r_ecx;" in before and "g_edx = _r_edx;" in before, b
++
++
++def test_a_register_written_on_one_path_is_written_back():
++    funcs = [CALLER, [TEST_ECX, _je(5), MOV_EAX_7, RET_4]]
++    _, names, on = _finish(funcs, True)
++    b = "\n".join(on[names[0]])
++    i = b.index("RECOMP_ABI_CALL")
++    assert "g_eax = _r_eax;" in b[b.rindex("\n", 0, b.rindex("\n", 0, i)):i], b
++
++
++CASES = [
++    [CALLER, [MOV_EAX_ECX, ADD_ECX_EDX, RET_4]],
++    [CALLER, [TEST_ECX, _je(5), MOV_EAX_7, RET_4]],
++    [CALLER, [MOV_EDX_5, MOV_EAX_7, _call(2), RET_4], [ADD_ECX_EDX, MOV_EAX_ECX, RET]],
++    [CALLER, [_call(2), RET_4], [MOV_EAX_7, _h("49"), TEST_ECX, _je(5), _call(2), RET]],  # dec ecx: 9 deep
++    [CALLER, [XOR_EDX, MOV_EAX_7, RET_4]],
++    [CALLER, [PUSH_ESI, MOV_ESI_EAX, MOV_EAX_7, ST_EAX, POP_ESI, RET_4]],
++]
++
++
++@pytest.mark.parametrize("funcs", CASES)
++def test_the_writeback_computes_what_the_memory_model_computes(funcs):
++    if not (shutil.which("gcc") or shutil.which("clang")):
++        pytest.skip("C compiler unavailable")
++    pend, names, off = _finish(funcs, False)
++    _, _, on = _finish(funcs, True)
++    protos = "".join("static void %s(void);\n" % n for n in names)
++    plain = protos + "\n".join("\n".join(p.lines) for p in pend.values())
++    a_text = protos + "\n".join("\n".join(off[n]) for n in names)
++    b_text = protos + "\n".join("\n".join(on[n]) for n in names)
++    with tempfile.TemporaryDirectory() as tmp:
++        a = _compile_run(plain, names[0], tmp, "plain")
++        b = _compile_run(a_text, names[0], tmp, "off")
++        c = _compile_run(b_text, names[0], tmp, "on")
++    assert a == b == c, (a, b, c)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-q"]))
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 004a52c..75772c2 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -35,6 +35,7 @@ from .stack_locals import localise_stack, ret_deltas, arg_windows, alloca_probes
+     elide_ret_pushes
+ from . import preserve
+ from . import touched
++from . import livein
+ 
+ 
+ # Float compares snapshot at the compare as well, and their conditions read
+@@ -585,6 +586,10 @@ class FunctionTranslator:
+         # caller's x87 positions in their locals too (--x87-balanced, touched.balanced)
+         self.x87_balanced = False
+         self.touched = {}
++        # a plain direct call does not write back the registers the callee
++        # writes on every path before it reads them (--callee-livein, livein.py)
++        self.callee_livein = False
++        self.callee_unread = {}
+         self.rodata_const_count = 0
+         self.kept = {}
+         self.preserve_stats = {}
+@@ -3737,6 +3742,8 @@ class FunctionTranslator:
+             self.touched = touched.analyse(pending)
+             if self.x87_balanced:
+                 self.touched = touched.balanced(pending, self.touched)
++        if self.callee_livein:
++            self.callee_unread = livein.unread(pending)
+         counts = {}
+         for s in summaries.values():
+             key = "+".join(sorted(s.preserved)) or ("none: " + s.why if s.why else "none")
+@@ -3759,7 +3766,7 @@ class FunctionTranslator:
+         if self.reg_locals or (has_fpu and self.x87_locals):
+             out, why = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS,
+                                     x87=self.x87_locals, regs=self.reg_locals,
+-                                    kept=self.kept, touched=self.touched)
++                                    kept=self.kept, touched=self.touched, unread=self.callee_unread)
+             key = why or "in locals"
+             if why is not None and self.x87_locals and self.reg_locals:
+                 # The x87 stack is what does not fit (more than eight positions
+@@ -3769,7 +3776,7 @@ class FunctionTranslator:
+                 # in its global (a load and a store around each use).
+                 regs_only, why_regs = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS,
+                                                    x87=False, regs=True, kept=self.kept,
+-                                                   touched=self.touched)
++                                                   touched=self.touched, unread=self.callee_unread)
+                 if why_regs is None:
+                     out, key = regs_only, "registers in locals, x87 not: " + why
+             lines = out
+@@ -4226,6 +4233,10 @@ class BatchTranslator:
+                                                 key=lambda kv: -kv[1]))
+             stats["stack_locals_slots"] = self.translator.stack_slots
+             stats["stack_locals_accesses"] = self.translator.stack_accesses
++        if getattr(self.translator, "callee_livein", False):
++            stats["callee_livein"] = {"functions": len(self.translator.callee_unread),
++                                      **{g: sum(1 for u in self.translator.callee_unread.values() if g in u)
++                                         for g in sorted(set().union(*self.translator.callee_unread.values()))}}
+         if getattr(self.translator, "ret_unread", False):
+             stats["ret_unread"] = {"functions": len(self.translator.ret_unread_names),
+                                    "call_sites": self.translator.ret_unread_sites}
+diff --git a/tools/recomp/x87_locals.py b/tools/recomp/x87_locals.py
+index 1f232fe..70a9ed1 100644
+--- a/tools/recomp/x87_locals.py
++++ b/tools/recomp/x87_locals.py
+@@ -460,7 +460,7 @@ def _rewrite(code, k, x87=True, regs=False, skip=frozenset()):
+ # ------------------------------------------------------------- the pass
+ 
+ class _Node:
+-    __slots__ = ("first", "last", "code", "kind", "gotos", "terminal", "label", "x87", "keeps", "touch")
++    __slots__ = ("first", "last", "code", "kind", "gotos", "terminal", "label", "x87", "keeps", "touch", "skip")
+ 
+     def __init__(self, first, last):
+         self.first, self.last = first, last
+@@ -468,6 +468,7 @@ class _Node:
+         self.x87 = False  # it names the x87 state (and the pass keeps that in locals)
+         self.keeps = frozenset()  # a call: the register globals it gives back (preserve.py)
+         self.touch = frozenset()  # a "call": the register globals the callee may touch (touched.py)
++        self.skip = frozenset()   # a direct call: the register globals the callee writes before reading (livein.py)
+ 
+ 
+ def _body_bounds(lines, macros, undefs):
+@@ -557,7 +558,7 @@ def _nodes(lines, lo, hi):
+     return nodes
+ 
+ 
+-def localise_x87(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None):
++def localise_x87(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None):
+     """lines: one function as translate_function emits it. Returns (lines,
+     None) with the x87 state (x87) and the registers (regs) in locals,
+     or (lines unchanged, reason). kept (with regs): {callee name: the globals
+@@ -566,9 +567,13 @@ def localise_x87(lines, macros, undefs, x87=True, regs=False, kept=None, touched
+     (with regs): {callee name: the register globals it may read or write, and
+     "x87" if it may touch the x87 stack}, from touched.py; around a plain call
+     to a callee that leaves the x87 stack alone only those go to memory and
+-    back, and the other locals stay as they are."""
++    back, and the other locals stay as they are. unread (with regs):
++    {callee name: the register globals it writes on every path before it
++    reads them}, from livein.py; before a plain direct call to it they are
++    not written back (it overwrites them; they are loaded after it as
++    before)."""
+     try:
+-        return _localise(lines, macros, undefs, x87, regs, kept or {}, touched or {}), None
++        return _localise(lines, macros, undefs, x87, regs, kept or {}, touched or {}, unread or {}), None
+     except _NotLocal as e:
+         return lines, str(e)
+ 
+@@ -717,9 +722,10 @@ def _kept_by(code, kept):
+     return kept.get(m.group(1), frozenset()) if m else frozenset()
+ 
+ 
+-def _localise(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None):
++def _localise(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None):
+     kept = kept or {}
+     touched = touched or {}
++    unread = unread or {}
+     bounds = _function_bounds(lines) if regs else _body_bounds(lines, macros, undefs)
+     if bounds is None:
+         raise _NotLocal("no body" if regs else "no x87 macros")
+@@ -754,6 +760,7 @@ def _localise(lines, macros, undefs, x87=True, regs=False, kept=None, touched=No
+                 raise _NotLocal("a goto in a statement that calls out or returns")
+             n.kind = "sync"
+             n.keeps = _kept_by(n.code, kept) if regs else frozenset()
++            n.skip = (_kept_by(n.code, unread) - n.keeps) if regs and not leaves else frozenset()
+             t = _touched_by(n.code, touched, x87) if regs and not leaves else None
+             if t is not None:
+                 n.kind, n.touch = "call", t
+@@ -983,10 +990,11 @@ def _emit(lines, lo, hi, nodes, labels, plan, flow, regs=False):
+     t = X87_LOCALS_PREFIX + "t"
+     load_macro = "_LOCALS_LOAD()" if regs else "%s_LOAD()" % X87_LOCALS_PREFIX.upper()
+ 
+-    def flush(s):
++    def flush(s, skip=frozenset()):
+         if _is_mem(s):
+             return ""
+         k, dirty, ks, sdirty = s
++        sdirty = sdirty - skip
+         parts = ["g_fp_stack[(%s + %du) & 7u] = %s;" % (t, p & 7, _slot(p)) for p in sorted(dirty) if p >= -k]
+         if ks != k:
+             parts.append("g_fp_top = (int)((%s + %du) & 7u);" % (t, (-k) & 7))
+@@ -1049,11 +1057,12 @@ def _emit(lines, lo, hi, nodes, labels, plan, flow, regs=False):
+             if n.kind in ("fp", "rregion") and _is_mem(s):
+                 out.append(indent + load_from(s))
+             if n.kind == "sync":
+-                f = flush(s)
++                f = flush(s, n.skip)
+                 if f:
+                     out.append(indent + f + note)
+             if n.kind == "call" and not _is_mem(s):
+-                f = " ".join("%s = %s;" % (g, _scalar(g)) for g in _SCALARS if g in s[3] and g in n.touch)
++                f = " ".join("%s = %s;" % (g, _scalar(g)) for g in _SCALARS
++                             if g in s[3] and g in n.touch and g not in n.skip)
+                 if "x87" in n.touch and s[2] != s[0]:
+                     # a balanced callee (x87_balanced) starts its stack at g_fp_top
+                     if not base:

@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 5 Nov 2026 20:32:41 -0500
+Subject: [PATCH] disasm: the int3 a call falls through to ends the body
+
+A call to a function that does not return (ExitThread, _CxxThrowException,
+abort) is followed by the linker's padding, int3 first, not by more of the
+caller. _find_function_end and recursive_descent did not know that and
+walked on through the int3 and the nop padding after it into whatever came
+next. When that next function starts on no prologue and nothing calls it
+directly -- a thread routine, whose address is only pushed for
+CreateThread -- it became the tail of the function before it and was never
+an entry of its own: the imm-ref pass sees an address inside a body, or one
+the earlier body's descent already claimed, and passes it by.
+
+Dead or Alive 3's thread routine at 0x0016A650 was lifted only as the tail
+of sub_0016A530, three functions that each end in a call to ExitThread
+merged into one; the new thread found no translated function at its start
+and the boot waited on it for ever.
+
+An int3 that starts where a call ends now ends the walk, as a ret does:
+in _find_function_end once every internal branch target is behind it (a
+branch to the int3 makes it a trap inside the body, and the walk goes on),
+and in recursive_descent's linear walk (code after it is reached only by a
+branch, which starts a walk of its own). The probes for callback bodies
+already read that shape as an exit. On Dead or Alive 3 sixteen bodies
+change: most lose the int3 they ended on, sub_0016A530 splits into its four
+functions, and the routine at 0x0016A650 is one.
+
+Tests: test_noreturn_call_int3.py.
+---
+ tools/disasm/engine.py                  |  8 +++
+ tools/disasm/functions.py               | 17 ++++++
+ tools/disasm/test_noreturn_call_int3.py | 71 +++++++++++++++++++++++++
+ 3 files changed, 96 insertions(+)
+ create mode 100644 tools/disasm/test_noreturn_call_int3.py
+
+diff --git a/tools/disasm/engine.py b/tools/disasm/engine.py
+index 357766e..a993b6e 100644
+--- a/tools/disasm/engine.py
++++ b/tools/disasm/engine.py
+@@ -1257,6 +1257,7 @@ class DisasmEngine:
+             if addr in visited_starts:
+                 continue
+             visited_starts.add(addr)
++            call_end = None
+ 
+             # Walk the instruction stream linearly from this start point
+             while True:
+@@ -1281,6 +1282,13 @@ class DisasmEngine:
+                     # matter. See docs/technical/ms-fusion-adoption-plan.md.
+                     break
+ 
++                # The int3 a call falls through to is the padding after a
++                # call that does not return, not more code: what follows it
++                # is reached only by a branch, which starts its own walk.
++                if insn.mnemonic == "int3" and addr == call_end:
++                    break
++                call_end = insn.end_address if insn.is_call else None
++
+                 reachable.add(addr)
+ 
+                 # Follow call targets (but continue past the call)
+diff --git a/tools/disasm/functions.py b/tools/disasm/functions.py
+index 854e9be..5173a76 100644
+--- a/tools/disasm/functions.py
++++ b/tools/disasm/functions.py
+@@ -1738,6 +1738,7 @@ class FunctionDetector:
+         max_addr = start   # exclusive end of the code decoded so far
+         max_target = start  # highest branch target that must be *inside* it
+         addr = start
++        call_end = None  # where the call just decoded ends, if it was one
+ 
+         # Upper bound
+         upper = sec_end if sec_end else start + 0x100000
+@@ -1762,6 +1763,22 @@ class FunctionDetector:
+             if insn is None:
+                 break
+ 
++            # A call that does not return is followed by the padding, int3
++            # first, not by more of the function: the body ends at the int3
++            # once every internal branch target is behind it, as at a ret.
++            # A branch to the int3 itself makes it a trap inside the body.
++            # Walking on took the padding and the next function with it when
++            # that one starts on no prologue and nothing calls it (DOA3: a
++            # thread routine at 0x0016A650, its address pushed for
++            # CreateThread, lifted only as the tail of sub_0016A530 that
++            # ends in a call to ExitThread; the thread's start found no
++            # translated function and the boot waited on it for ever).
++            if (addr == call_end and addr > max_target
++                    and insn.mnemonic == "int3"):
++                break
++            call_end = (insn.end_address if getattr(insn, "is_call", False)
++                        else None)
++
+             end = insn.end_address
+             if end > max_addr:
+                 max_addr = end
+diff --git a/tools/disasm/test_noreturn_call_int3.py b/tools/disasm/test_noreturn_call_int3.py
+new file mode 100644
+index 0000000..5022534
+--- /dev/null
++++ b/tools/disasm/test_noreturn_call_int3.py
+@@ -0,0 +1,71 @@
++"""The int3 a call falls through to ends the body: it is the padding after a
++call that does not return.
++
++_find_function_end and recursive_descent walked on through it, over the nop
++padding and into the next function, when that one starts on no prologue and
++nothing calls it directly. Dead or Alive 3's thread routine at 0x0016A650,
++whose address it pushes for CreateThread, was lifted only as the tail of
++sub_0016A530 (which ends in a call to ExitThread); the new thread found no
++translated function and the boot waited on it for ever. A branch to the int3
++makes it a trap inside the body, which goes on.
++"""
++import struct
++
++from tools.disasm.functions import FunctionDetector
++from tools.disasm.labels import LabelManager
++from tools.disasm.test_returning_body_switch import BASE, _engine
++from tools.disasm.xrefs import XRefTracker
++
++EXIT = BASE + 0x40  # a function that does not return (here just a ret)
++
++
++def _call(at, target):
++    return b"\xe8" + struct.pack("<i", target - (at + 5))
++
++
++def _image(trap=False):
++    # +0:   A: push ebp ; mov ebp, esp ; [je +8] ; call EXIT ; int3 ; nop...
++    # +16:  B: xor eax, eax ; ret        (no prologue, never called directly)
++    # +32:  C: mov eax, B ; ret          (B's address taken)
++    # +64:  EXIT: ret
++    a = b"\x55\x8b\xec"
++    if trap:
++        a += b"\x74\x05"  # je to the int3
++    a += _call(BASE + len(a), EXIT)
++    int3 = BASE + len(a)
++    a += b"\xcc"
++    a += b"\x90" * (16 - len(a))
++    b = b"\x33\xc0\xc3" + b"\xcc" * 13
++    c = b"\xb8" + struct.pack("<I", BASE + 16) + b"\xc3"
++    c += b"\xcc" * (32 - len(c))
++    return a + b + c + b"\xc3" + b"\xcc" * 15, int3
++
++
++def test_body_ends_at_the_int3_after_a_call():
++    data, int3 = _image()
++    engine, image = _engine(data)
++    det = FunctionDetector(engine, image, XRefTracker(), LabelManager())
++    assert det._find_function_end(BASE, None, BASE + len(data)) == int3
++
++
++def test_descent_stops_at_the_int3_after_a_call():
++    data, _ = _image()
++    engine, _ = _engine(data)
++    reached = engine.recursive_descent([BASE], [(BASE, EXIT)])
++    assert BASE + 16 not in reached
++
++
++def test_the_next_function_is_found():
++    data, int3 = _image()
++    engine, image = _engine(data)
++    det = FunctionDetector(engine, image, XRefTracker(), LabelManager())
++    det.detect_all([image.section])
++    assert det.functions[BASE].end <= BASE + 16, hex(det.functions[BASE].end)
++    assert BASE + 16 in det.functions
++
++
++def test_an_int3_branched_to_is_a_trap_inside_the_body():
++    data, int3 = _image(trap=True)
++    engine, image = _engine(data)
++    det = FunctionDetector(engine, image, XRefTracker(), LabelManager())
++    assert det._find_function_end(BASE, None, BASE + len(data)) > int3
+-- 
+2.43.0
+

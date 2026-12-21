@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 05 Nov 2026 11:17:29 -0500
+Subject: [PATCH] recomp: --manual-abi takes a hand-written wrapper of a generated body to keep the body's convention
+
+A project that replaces a function by hand and keeps the lifted code as
+its fallback defines sub_X itself and calls the generated body as
+sub_X_gen (manual_scan). touched.py sees sub_X as a call to code that is
+not generated, so every caller of it, and every caller of those, is
+unknown and each call to them a full sync. In Halo, with Direct3D 8
+replaced, 106 such wrappers stand where the D3D functions were, reached
+from much of the game's code.
+
+The code a project writes in place of a body takes the body's arguments
+and gives its results, and pops what it pops: it keeps the body's
+convention. --manual-abi takes it to: a wrapper touches what sub_X_gen
+touches (with all it calls), and eax, ecx, edx and esp (the convention's
+arguments and results), and gets an entry of its own, balanced on the x87
+stack when its body is (the hand-written side does not touch the guest's
+x87 stack); a known x87 effect of the body (a float result) is not carried
+over. A project that gives a wrapper another convention -- a register
+argument the body does not read -- leaves the option off.
+---
+ tools/recomp/__main__.py        |    5 +++++
+ tools/recomp/test_manual_abi.py |   64 ++++++++++++++++++++++++++++++++++++++++
+ tools/recomp/touched.py         |   48 ++++++++++++++++++++++++++++++++++++++++-------
+ tools/recomp/translator.py      |    6 +++++-
+ 4 files changed, 115 insertions(+), 8 deletions(-)
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -347,6 +347,10 @@
+                              "touch eax, ecx, edx, esp, the x87 state and the SSE and MMX registers and gives "
+                              "ebx, esi and edi back without reading them: a function that makes one is known "
+                              "to its callers, and the call keeps those three in the caller's locals (touched.py)")
++    parser.add_argument("--manual-abi", action="store_true",
++                        help="With --callee-regs: a hand-written function that wraps its generated body "
++                             "(sub_X_gen) touches what that body touches and eax, ecx, edx and esp: the "
++                             "project's code keeps the body's convention (touched.py)")
+     parser.add_argument("--x87-sync-calls", action="store_true",
+                         help="With --callee-regs: around a direct call to a callee whose effect on the x87 "
+                              "stack is not known, the x87 state goes to memory and back and only the "
+@@ -503,6 +507,7 @@
+     translator.translator.x87_balanced = args.x87_balanced
+     translator.translator.x87_calls = args.x87_balanced and args.x87_calls
+     translator.translator.icall_abi = args.callee_regs and args.icall_abi
++    translator.translator.manual_abi = args.callee_regs and args.manual_abi
+     translator.translator.x87_sync_calls = args.callee_regs and args.x87_sync_calls
+     translator.translator.stack_locals = args.stack_locals
+     translator.translator.stack_deltas = args.stack_deltas
+diff --git a/tools/recomp/test_manual_abi.py b/tools/recomp/test_manual_abi.py
+new file mode 100644
+--- /dev/null
++++ b/tools/recomp/test_manual_abi.py
+@@ -0,0 +1,64 @@
++"""
++--manual-abi (touched.py): a hand-written function that wraps its generated
++body keeps the body's convention.
++"""
++
++import os
++import sys
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import touched  # noqa: E402
++from tools.recomp.translator import FP_STACK_MACROS, FP_STACK_UNDEFS  # noqa: E402
++
++
++def _fn(name, body):
++    return ["void %s(void)" % name, "{"] + body + ["}", ""]
++
++
++_ICALL = ("    { uint32_t _icall_target = MEM32(esi + 0x48); PUSH32(esp, 0x00003010u); "
++          "RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, 0x0000300Cu); } /* indirect call */")
++
++
++def _funcs():
++    return {
++        # an indirect call through a pointer esi points at
++        "sub_00003000": _fn("sub_00003000", ["    { uint32_t _icall_esp = g_esp;", _ICALL, "    }",
++                                             "    return;"]),
++        # its caller, which names ebx itself
++        "sub_00004000": _fn("sub_00004000", ["    ebx = 1;",
++                                             "    PUSH32(esp, 0x00004008u); RECOMP_ABI_CALL(0x00003000u, sub_00003000);",
++                                             "    return;"]),
++        # a kernel import thunk, a call by address, a jump table's last resort
++        "sub_00005000": _fn("sub_00005000", ["    g_seh_ebp = ebp; RECOMP_ITAIL(MEM32(0x1D6730)); return;"]),
++        "sub_00006000": _fn("sub_00006000", ["    g_seh_ebp = ebp; RECOMP_ITAIL(0x00123456u); return;"]),
++        "sub_00007000": _fn("sub_00007000", ["    { uint32_t _jt = MEM32(edx * 4 + 0x7100); /* switch: 1 entries, 1 targets */",
++                                             "    if (_jt == 0x00007010u) goto loc_00007010;",
++                                             "    g_seh_ebp = ebp; RECOMP_ITAIL(_jt); return; }",
++                                             "loc_00007010: ;", "    eax = 2;", "    return;"]),
++        # a jump through a table that is not a switch the lifter saw
++        "sub_00008000": _fn("sub_00008000", ["    g_seh_ebp = ebp; RECOMP_ITAIL(MEM32(ecx * 4 + 0x8100)); return;"]),
++        # a wrapper's body (sub_00009000 is hand-written), and a caller of the wrapper
++        "sub_00009000_gen": _fn("sub_00009000_gen", ["    eax = MEM32(esp + 4);", "    esp += 8;", "    return;"]),
++        "sub_0000A000": _fn("sub_0000A000", ["    PUSH32(esp, 0x0000A008u); RECOMP_ABI_CALL(0x00009000u, sub_00009000);",
++                                             "    return;"]),
++    }
++
++
++def test_a_wrapper_touches_its_body_and_the_convention():
++    t = touched.analyse(_funcs(), manual_abi=True)
++    assert t["sub_00009000"] == {"g_eax", "g_ecx", "g_edx", "g_esp"}, sorted(t["sub_00009000"])
++    assert t["sub_0000A000"] == {"g_eax", "g_ecx", "g_edx", "g_esp"}, sorted(t["sub_0000A000"])
++    # a balanced body gives a balanced wrapper
++    funcs = _funcs()
++    funcs["sub_00009000_gen"] = _fn("sub_00009000_gen", FP_STACK_MACROS + [
++        "    fp_push(MEMF(esp + 4));", "    MEMF_SET(esp + 8, (float)fp_pop());", "    return;"] + FP_STACK_UNDEFS)
++    t = touched.balanced(funcs, touched.analyse(funcs, manual_abi=True))
++    assert touched.X87_BALANCED in t["sub_00009000"] and touched.X87_BALANCED in t["sub_0000A000"], t
++
++
++if __name__ == "__main__":
++    for name, fn in sorted(globals().items()):
++        if name.startswith("test_"):
++            fn()
++    print("ok")
+diff --git a/tools/recomp/touched.py b/tools/recomp/touched.py
+--- a/tools/recomp/touched.py
++++ b/tools/recomp/touched.py
+@@ -38,6 +38,16 @@
+ decode (RECOMP_ITAIL of an address) and an indirect jump of another form stay
+ unknown. The int 0x2d debug service (it only logs) and expm1 (libm) touch no
+ register either.
++
++With --manual-abi (analyse(manual_abi=True)) a hand-written function that wraps
++its generated body (the project defines sub_X and calls the lifted code as
++sub_X_gen, manual_scan) is known: it may touch what sub_X_gen touches and
++ABI_INT, the registers of the convention's arguments and results. The project
++asserts that much for the code it writes in place of the body: it takes the
++body's arguments and gives its results (and pops what it pops), and changes
++no other register. Such a wrapper gets an entry of its own, with x87_balanced
++when its body has it (the hand-written side never touches the guest's x87
++stack); a known x87 effect of the body (a float result) is not carried over.
+ """
+ 
+ import re
+@@ -87,6 +97,8 @@
+ # arguments and results among them; ebx, esi and edi are not.
+ ABI_CALL = frozenset(("g_eax", "g_ecx", "g_edx", "g_esp", X87, X87_ICALL, "g_fp_control_word", "g_fp_cmp",
+                       "g_fp_cc") + tuple("g_xmm%d" % i for i in range(8)) + tuple("g_mm%d" % i for i in range(8)))
++# --manual-abi: what the hand-written side of a wrapper may touch beside its body
++ABI_INT = frozenset(("g_eax", "g_ecx", "g_edx", "g_esp"))
+ # --icall-abi: also no register (a guarded call's counters, the debug service's
+ # log, a libm function)
+ _PURE_ABI = frozenset(("RECOMP_ICALL_GUARD_HIT", "RECOMP_ICALL_GUARD_MISS", "recomp_debug_service", "expm1"))
+@@ -134,7 +146,13 @@
+                      if not m.group(1).startswith(("xmm", "mm")))
+ 
+ 
+-def _of(text, names, icall_abi=False):
++def wrappers(names):
++    """--manual-abi: {sub_X: sub_X_gen} for the hand-written functions among
++    the names a body may call that wrap a generated body of names."""
++    return {n[:-4]: n for n in names if n.endswith("_gen") and n[:-4] not in names}
++
++
++def _of(text, names, icall_abi=False, wrapped=None):
+     """(the registers the text names, the generated functions it calls, unknown)"""
+     abi = False
+     if icall_abi:
+@@ -151,12 +169,17 @@
+     for m in _FUNC.finditer(text):  # a call, or its address passed on
+         if m.group(1) in names:
+             calls.add(m.group(1))
++        elif wrapped and m.group(1) in wrapped:
++            calls.add(wrapped[m.group(1)])  # a wrapper: its body, and its own side (below)
++            regs |= ABI_INT
+         else:
+             unknown = True
+     for m in _CALLISH.finditer(text):
+         name = m.group(1)
+         if name in names:
+             calls.add(name)
++        elif wrapped and name in wrapped:
++            pass  # counted above
+         elif not (name in _PURE or name.startswith(_PURE_PREFIX)
+                   or (icall_abi and name in _PURE_ABI)
+                   or re.fullmatch(r"(S?MEM(8|16|32|64|F|D)|MEM[FD]_SET)_(D|SP)", name)):
+@@ -164,17 +187,19 @@
+     return regs, calls, unknown
+ 
+ 
+-def analyse(functions, map=None, icall_abi=False):
++def analyse(functions, map=None, icall_abi=False, manual_abi=False):
+     """functions: {C name: lines of the function as translate_function makes
+     them}. Returns {C name: frozenset of the register globals (and X87) it and
+     its callees may touch} for the functions whose callees are all known; the
+     others are left out (they may touch everything). map(fn, items) ->
+-    [fn(item) ...] reads the bodies (default: here). icall_abi: --icall-abi's
+-    (above)."""
++    [fn(item) ...] reads the bodies (default: here). icall_abi, manual_abi:
++    --icall-abi's and --manual-abi's (above); with manual_abi a wrapper whose
++    body is known gets an entry too."""
+     names = set(functions)
++    wrapped = wrappers(names) if manual_abi else None
+     own, calls, unknown = {}, {}, set()
+     order = list(functions)
+-    read = lambda name: _of(_strip("\n".join(functions[name])), names, icall_abi)
++    read = lambda name: _of(_strip("\n".join(functions[name])), names, icall_abi, wrapped)
+     for name, (r, c, u) in zip(order, (map or (lambda f, items: [f(i) for i in items]))(read, order)):
+         own[name], calls[name] = r, c - {name}
+         if u:
+@@ -201,7 +226,11 @@
+                 t |= touch[c]
+             if len(t) != before:
+                 changed = True
+-    return {n: frozenset(t) for n, t in touch.items()}
++    out = {n: frozenset(t) for n, t in touch.items()}
++    for w, body in (wrapped or {}).items():
++        if body in out:
++            out[w] = out[body] | ABI_INT
++    return out
+ 
+ 
+ def balanced(functions, touch):
+@@ -223,8 +252,13 @@
+     for n in cand:
+         for c in set(_FUNC.findall(_strip("\n".join(functions[n])))):
+             callers.setdefault(c, set()).add(n)
++    # a wrapper (--manual-abi: an entry that is not a body) is as balanced as its body
++    alias = {w: w + "_gen" for w in touch if w not in functions and (w + "_gen") in functions}
++    for w, body in alias.items():
++        callers.setdefault(body, set()).update(callers.get(w, ()))
+ 
+     def ok(c):
++        c = alias.get(c, c)
+         t = touch.get(c)
+         return t is not None and (X87 not in t or c in cand)
+ 
+@@ -234,7 +268,7 @@
+         if n in cand and not x87_balanced(functions[n], ok):
+             cand.discard(n)
+             work.extend(sorted(callers.get(n, ()) & cand))
+-    return {n: (t | {X87_BALANCED} if n in cand else t) for n, t in touch.items()}
++    return {n: (t | {X87_BALANCED} if alias.get(n, n) in cand else t) for n, t in touch.items()}
+ 
+ 
+ def with_effects(touch, effects):
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -630,6 +630,10 @@
+         # call itself keeps those three in the caller's locals (--icall-abi)
+         self.icall_abi = False
+         self.icall_abi_sites = 0
++        # with callee_regs: a hand-written wrapper of a generated body
++        # (sub_X_gen) touches what its body touches and the convention's
++        # argument and result registers (--manual-abi, touched.py)
++        self.manual_abi = False
+         # with callee_regs: a direct call to a callee whose effect on the x87
+         # stack is not known takes the x87 state through memory and keeps
+         # the registers it does not touch in their locals, instead of
+@@ -3870,7 +3874,7 @@
+                                                              carry=self.stack_deltas, frames=self.stack_frames,
+                                                              reach=reach))
+         if self.callee_regs:
+-            self.touched = touched.analyse(pending, map, icall_abi=self.icall_abi)
++            self.touched = touched.analyse(pending, map, icall_abi=self.icall_abi, manual_abi=self.manual_abi)
+             if self.x87_balanced:
+                 self.touched = touched.balanced(pending, self.touched)
+         effects = None
+-- 
+2.43.0
+

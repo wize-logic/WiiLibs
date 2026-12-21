@@ -1,0 +1,827 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 05 Nov 2026 07:57:14 -0500
+Subject: [PATCH] recomp: --reg-args passes the integer registers as C arguments on direct calls
+
+With --callee-regs and --keep-preserved, a function keeps the integer
+registers in C locals, but every direct call still writes them back to the
+register globals (g_eax ... g_esp) and reloads them after: on a 32-bit
+PowerPC host, a store and a load per register per call, and the callee
+loads them all again at its entry.
+
+--reg-args gives every generated function a second entry beside
+`void sub_X(void)`:
+
+    uint64_t sub_X_rc(uint32_t _a_esp, ...)
+
+taking as C arguments esp, eax and the integer registers its own body names
+(touched.own_registers), and returning eax in the low and esp in the high
+word. A localised body becomes sub_X_rc, and sub_X a wrapper over it
+(RECOMP_RC_WRAP_<mask>: the globals in, the globals out); a body that is not
+localised stays void and gets a shim (RECOMP_RC_SHIM). In the callee the
+parameters are locals, dirty from the entry; `esp += N; return;` writes back
+all but eax and esp and returns the pair, and a tail call `sub_Y(); return;`
+becomes `return sub_Y_rc(...)`. A caller that keeps its registers in locals
+pushes the return address on its local esp (or only moves it, for a
+ret_unread callee), calls sub_X_rc with its locals and takes eax and esp
+from the value; memory is the truth for every other register after the call
+(the callee writes its parameters back at its returns). Other calls (a
+caller whose state is in memory, a bound host function, an indirect call)
+go through the void entry as before.
+
+The results are the same bit for bit; only the register traffic at calls
+goes. Generated declarations go into recomp_funcs.h
+(FunctionTranslator.reg_args_declarations).
+---
+ templates/runtime/recomp_types.h |   43 ++++++++++++++++++++++++++++++++++++++++
+ tools/recomp/__main__.py         |    5 +++++
+ tools/recomp/test_reg_args.py    |  159 ++++++++++++++++++++++++++++++++++++++++
+ tools/recomp/touched.py          |    7 +++++++
+ tools/recomp/translator.py       |   98 ++++++++++++++++++++++++++++++++++++++++----
+ tools/recomp/x87_locals.py       |  225 ++++++++++++++++++++++++++++++++++++++++---------------
+ 6 files changed, 518 insertions(+), 19 deletions(-)
+
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -1319,6 +1319,49 @@
+ #define RECOMP_ABI_CALL(va, fn) (fn)()
+ #endif
+ 
++/* Registers as arguments (tools/recomp --reg-args). Each generated function
++ * also has a second entry, `uint64_t sub_X_rc(uint32_t _a_esp, uint32_t _a_eax,
++ * ...)`: the integer registers it may touch (with all it calls; esp and eax
++ * always) come in as C arguments, in the order esp, eax, ecx, edx, ebx, esi,
++ * edi, and eax and esp go back in its value (esp in the high half: two
++ * registers on a 32-bit host); every other register is in its global when it
++ * returns, as with `void sub_X(void)`, which stays the entry the dispatch
++ * table, indirect calls and the runtime call. A direct call from a function
++ * that keeps its registers in C locals passes them so (RECOMP_RC_CALL),
++ * instead of storing them to their globals for the callee to load again, and
++ * the same for the two it gets back. When a function's body takes its
++ * registers as arguments, sub_X is a wrapper over sub_X_rc (recomp_funcs.h's
++ * RECOMP_RC_WRAP_<list>); when not, sub_X_rc is a wrapper over sub_X. Under
++ * RECOMP_ABI_CHECK the calls through the globals (RECOMP_ABI_CALL_RC) are
++ * checked as before; the ones with arguments are not. */
++/* The return address such a call pushes on the caller's local esp (a runtime
++ * may give it a cheaper form). */
++#ifndef RECOMP_PUSH32_RET
++#define RECOMP_PUSH32_RET(sp, val) PUSH32(sp, val)
++#endif
++#define RECOMP_RC_PACK(eax, esp) (((uint64_t)(uint32_t)(esp) << 32) | (uint64_t)(uint32_t)(eax))
++/* fn's second entry called with the arguments (locals or globals); eax and
++ * esp back into o_eax and o_esp. */
++#define RECOMP_RC_INTO(fn, o_eax, o_esp, ...) do { \
++    uint64_t _rcv = fn##_rc(__VA_ARGS__); \
++    (o_eax) = (uint32_t)_rcv; (o_esp) = (uint32_t)(_rcv >> 32); \
++} while (0)
++#if defined(RECOMP_CALL_PROFILE) && !defined(RECOMP_ABI_CHECK)
++#define RECOMP_RC_CALL(va, fn, o_eax, o_esp, ...) do { \
++    recomp_call_profile_hit(va); RECOMP_RC_INTO(fn, o_eax, o_esp, __VA_ARGS__); \
++} while (0)
++#else
++#define RECOMP_RC_CALL(va, fn, o_eax, o_esp, ...) RECOMP_RC_INTO(fn, o_eax, o_esp, __VA_ARGS__)
++#endif
++/* The same from and to the globals (a caller whose registers are in memory):
++ * a call by name, and a direct call (RECOMP_ABI_CALL's). */
++#define RECOMP_CALL_RC(fn, ...) RECOMP_RC_INTO(fn, g_eax, g_esp, __VA_ARGS__)
++#ifdef RECOMP_ABI_CHECK
++#define RECOMP_ABI_CALL_RC(va, fn, ...) RECOMP_ABI_CALL(va, fn)
++#else
++#define RECOMP_ABI_CALL_RC(va, fn, ...) RECOMP_RC_CALL(va, fn, g_eax, g_esp, __VA_ARGS__)
++#endif
++
+ /* A guarded arm of an indirect call. When a recorded run saw a call site
+  * reach only a few translated functions, the lifter compares the target
+  * against each and calls the match directly (RECOMP_ABI_CALL), falling back
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -367,6 +367,10 @@
+                         help="With --reg-locals and --keep-preserved: before a direct call, the registers "
+                              "the callee (with all it calls) writes on every path before it reads them "
+                              "are not written back (livein.py)")
++    parser.add_argument("--reg-args", action="store_true",
++                        help="With --reg-locals and --callee-regs: every function also takes the integer "
++                             "registers as C arguments (sub_X_rc), and a direct call from a caller that keeps "
++                             "its registers in locals passes them so, with eax and esp back in its value")
+     parser.add_argument("--ret-unread", action="store_true",
+                         help="With --stack-locals: a direct call to a function that neither reads "
+                              "nor writes its return address, nor does anything it calls, moves "
+@@ -468,6 +472,7 @@
+     translator.translator.stack_saves = args.stack_saves
+     translator.translator.ret_unread = args.ret_unread
+     translator.translator.callee_livein = args.callee_livein
++    translator.translator.reg_args = args.reg_args
+     translator.translator.mem_disp = args.mem_disp
+     translator.translator.stack_disp = args.stack_disp
+ 
+diff --git a/tools/recomp/test_reg_args.py b/tools/recomp/test_reg_args.py
+new file mode 100644
+--- /dev/null
++++ b/tools/recomp/test_reg_args.py
+@@ -0,0 +1,159 @@
++"""
++--reg-args: every generated function also takes the integer registers as C
++arguments (sub_X_rc), and a direct call from a caller that keeps its
++registers in locals passes them so, with eax and esp back in the value
++(x87_locals, translator).
++
++These checks lift small x86 functions (test_preserve's harness), finish them
++as the pipeline does (analyse_pending, finish_function), look at the text,
++and compile and run each case with the memory model and with the option
++(test_stack_locals' harness).
++"""
++
++import os
++import re
++import shutil
++import sys
++import tempfile
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp.test_preserve import _lift  # noqa: E402
++from tools.recomp.test_stack_locals import _compile_run  # noqa: E402
++
++
++def _h(s):
++    return bytes.fromhex(s.replace(" ", ""))
++
++
++def _call(i):
++    return ("call", i)
++
++
++RET, RET_4 = _h("C3"), _h("C20400")
++MOV_EAX_7 = _h("B807000000")          # mov eax, 7
++MOV_EDX_5 = _h("BA05000000")          # mov edx, 5
++MOV_ECX_9 = _h("B909000000")          # mov ecx, 9
++LD_EAX_ARG = _h("8B442404")           # mov eax, [esp+4]
++ADD_EAX_1 = _h("83C001")              # add eax, 1
++ADD_ECX_EDX = _h("03CA")              # add ecx, edx
++MOV_EAX_ECX = _h("8BC1")              # mov eax, ecx
++TEST_ECX = _h("85C9")                 # test ecx, ecx
++ST_EAX = _h("A300200000")             # mov [0x2000], eax
++ST_EDX = _h("89150420 0000")          # mov [0x2004], edx
++ST_ESI = _h("89350820 0000")          # mov [0x2008], esi
++PUSH_ESI, POP_ESI, PUSH_EAX = _h("56"), _h("5E"), _h("50")
++MOV_ESI_EAX = _h("8BF0")              # mov esi, eax
++ADD_ESP_4 = _h("83C404")
++ICALL_ECX = _h("FFD1")                # call ecx (an unknown call: the callee keeps the memory model around it)
++DEC_ECX = _h("49")
++
++
++def _je(n):
++    return bytes([0x74, n])
++
++
++def _jmp_rel32(i):
++    return ("jmp", i)
++
++
++def _finish(funcs, on):
++    t, pend, names = _lift(funcs)
++    t.callee_regs = t.x87_balanced = t.callee_livein = True
++    t.reg_args = on
++    t.analyse_pending({names[i]: p.lines for i, p in pend.items()})
++    out = {names[i]: t.finish_function(p.lines, p.has_fpu) for i, p in pend.items()}
++    return t, pend, names, out
++
++
++# a caller with eax, ecx, edx and esi changed before a call (an argument pushed from eax), and their
++# values after it stored
++CALLER = [PUSH_ESI, MOV_EAX_7, MOV_ECX_9, MOV_EDX_5, MOV_ESI_EAX, PUSH_EAX, _call(1), ADD_ESP_4, ST_EAX, ST_EDX,
++          ST_ESI, POP_ESI, RET]
++
++
++def test_every_function_gets_the_second_entry():
++    t, _, names, out = _finish([CALLER, [MOV_EAX_ECX, ADD_ECX_EDX, RET_4]], True)
++    assert set(t.rc_names) == set(names), t.rc_names
++    # the caller touches everything its callee does; the callee reads ecx and edx, writes eax
++    assert t.rc_names[names[1]] == ("g_esp", "g_eax", "g_ecx", "g_edx"), t.rc_names
++    for n in names:
++        text = out[n]
++        assert ("uint64_t %s_rc(uint32_t _a_esp, uint32_t _a_eax" % n) in text, text
++        assert ("void %s(void) { RECOMP_RC_WRAP_" % n) in text, text
++
++
++def test_the_call_passes_the_registers():
++    _, _, names, out = _finish([CALLER, [MOV_EAX_ECX, ADD_ECX_EDX, RET_4]], True)
++    a = out[names[0]]
++    i = a.index("RECOMP_RC_CALL(")
++    line = a[a.rindex("\n", 0, i):a.index("\n", i)]
++    assert line.rstrip().endswith("_r_esp, _r_eax, _r_ecx, _r_edx); /* call 0x00001000 */") or \
++        "_r_esp, _r_eax, _r_ecx, _r_edx);" in line, line
++    before = a[a.rindex("\n", 0, a.rindex("\n", 0, i)):i]
++    assert "g_eax = _r_eax;" not in before and "g_ecx = _r_ecx;" not in before, a
++    # the callee takes them: no load of a register global at its entry that is not overwritten by an argument
++    b = out[names[1]]
++    assert "_r_ecx = _a_ecx;" in b and "_r_edx = _a_edx;" in b and "_r_esp = _a_esp;" in b, b
++    assert "return RECOMP_RC_PACK(_r_eax, _r_esp);" in b, b
++
++
++def test_an_unknown_call_keeps_the_globals():
++    # the callee calls through ecx: its body writes back before that call as before
++    _, _, names, out = _finish([CALLER, [MOV_EAX_ECX, ICALL_ECX, RET_4]], True)
++    b = out[names[1]]
++    assert re.search(r"g_ecx = _r_ecx;.*state to memory", b), b
++
++
++CASES = [
++    [CALLER, [MOV_EAX_ECX, ADD_ECX_EDX, RET_4]],
++    [CALLER, [TEST_ECX, _je(5), MOV_EAX_7, RET_4]],
++    [CALLER, [MOV_EDX_5, MOV_EAX_7, _call(2), RET_4], [ADD_ECX_EDX, MOV_EAX_ECX, RET]],
++    [CALLER, [_call(2), RET_4], [MOV_EAX_7, DEC_ECX, TEST_ECX, _je(5), _call(2), RET]],  # recursion, 9 deep
++    [CALLER, [PUSH_ESI, MOV_ESI_EAX, MOV_EAX_7, ST_EAX, POP_ESI, RET_4]],
++    [CALLER, [LD_EAX_ARG, ADD_EAX_1, MOV_ESI_EAX, RET_4]],  # esi changed and not given back
++]
++
++
++def _program(t, names, out):
++    protos = "".join("void %s(void);\n" % n for n in names) + "\n".join(t.reg_args_declarations()) + "\n"
++    return RC_HARNESS + protos + "\n".join(out[n] for n in names)
++
++
++RC_HARNESS = r"""
++#define RECOMP_PUSH32_RET(sp, v) PUSH32(sp, v)
++#define RECOMP_RC_PACK(eax, esp) (((uint64_t)(uint32_t)(esp) << 32) | (uint64_t)(uint32_t)(eax))
++#define RECOMP_RC_INTO(fn, o_eax, o_esp, ...) do { \
++    uint64_t _rcv = fn##_rc(__VA_ARGS__); (o_eax) = (uint32_t)_rcv; (o_esp) = (uint32_t)(_rcv >> 32); } while (0)
++#define RECOMP_RC_CALL(va, fn, o_eax, o_esp, ...) RECOMP_RC_INTO(fn, o_eax, o_esp, __VA_ARGS__)
++#define RECOMP_CALL_RC(fn, ...) RECOMP_RC_INTO(fn, g_eax, g_esp, __VA_ARGS__)
++#define RECOMP_ABI_CALL_RC(va, fn, ...) RECOMP_CALL_RC(fn, __VA_ARGS__)
++static uint32_t icall_hits;
++#define RECOMP_ICALL(t) do { icall_hits += (t); g_esp += 4; } while (0)
++#define RECOMP_ICALL_SAFE(t) RECOMP_ICALL(t)
++#define RECOMP_ICALL_SAFE_AT(va, t) RECOMP_ICALL(t)
++"""
++
++
++@pytest.mark.parametrize("funcs", CASES)
++def test_the_arguments_compute_what_the_memory_model_computes(funcs):
++    if not (shutil.which("gcc") or shutil.which("clang")):
++        pytest.skip("C compiler unavailable")
++    _, pend, names, off = _finish(funcs, False)
++    t, _, _, on = _finish(funcs, True)
++    assert "RECOMP_RC_CALL(" in on[names[0]], on[names[0]]
++    protos = "".join("void %s(void);\n" % n for n in names)
++    plain = protos + "\n".join("\n".join(p.lines) for p in pend.values())
++    a_text = RC_HARNESS + protos + "\n".join(off[n] for n in names)
++    b_text = _program(t, names, on)
++    with tempfile.TemporaryDirectory() as tmp:
++        a = _compile_run(RC_HARNESS + plain, names[0], tmp, "plain")
++        b = _compile_run(a_text, names[0], tmp, "off")
++        c = _compile_run(b_text, names[0], tmp, "on")
++    assert a == b == c, (a, b, c)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-q"]))
+diff --git a/tools/recomp/touched.py b/tools/recomp/touched.py
+--- a/tools/recomp/touched.py
++++ b/tools/recomp/touched.py
+@@ -59,6 +59,13 @@
+ 
+ def _strip(text):
+     return _STRING.sub('""', _COMMENT.sub(" ", text))
++
++
++def own_registers(lines):
++    """The integer register globals a function's own body names (not those
++    of what it calls): the arguments it takes with --reg-args."""
++    return frozenset("g_" + m.group(1) for m in _REG.finditer(_strip("\n".join(lines)))
++                     if not m.group(1).startswith(("xmm", "mm")))
+ 
+ 
+ def _of(text, names):
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -31,7 +31,7 @@
+ from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
+                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
+                      detect_setjmp_helpers, _func_ident, _operand_width)
+-from .x87_locals import localise_x87
++from .x87_locals import localise_x87, RegArgs, rc_params, rc_signature, rc_mask, reg_args_declarations
+ from .jobs import jobs_map
+ from .stack_locals import localise_stack, ret_deltas, arg_windows, frame_reaches, alloca_probes, Frames, ret_unread, \
+     elide_ret_pushes
+@@ -496,8 +496,14 @@
+ # in the order a serial run inserts them, which the header, the stub file and
+ # summary.json follow. The fixpoints over the summaries stay serial.
+ _FINISH_COUNTERS = ("stack_slots", "stack_accesses", "kept_sites",
+-                    "rodata_const_count", "ret_unread_sites", "mem_disp_count")
++                    "rodata_const_count", "ret_unread_sites", "mem_disp_count",
++                    "reg_args_bodies", "reg_args_sites")
+ _FINISH_TALLIES = ("stack_stats", "x87_stats")
++
++# --reg-args: a generated function's signature, and the calls of one by name
++_SIGNATURE = re.compile(r"void (sub_[0-9A-Fa-f]{8}\w*)\(void\)")
++_ABI_CALL = re.compile(r"\bRECOMP_ABI_CALL\((\s*0x[0-9A-Fa-f]+u?\s*),\s*(\w+)\s*\)")
++_BARE_CALL = re.compile(r"(?<![\w.>])(sub_[0-9A-Fa-f]{8}\w*)\(\);")
+ 
+ 
+ class _AnyOf:
+@@ -615,6 +621,16 @@
+         # writes on every path before it reads them (--callee-livein, livein.py)
+         self.callee_livein = False
+         self.callee_unread = {}
++        # with callee_regs: every generated function also takes the integer
++        # registers as C arguments and gives eax and esp back in its value
++        # (`uint64_t sub_X_rc(uint32_t _a_esp, ...)`; `void sub_X(void)` stays the
++        # entry for the dispatch table and indirect calls), and a direct call
++        # where the caller keeps its registers in locals passes them so,
++        # instead of writing them back and loading them again (--reg-args)
++        self.reg_args = False
++        self.rc_names = {}  # name: its arguments (x87_locals.rc_params)
++        self.reg_args_bodies = 0
++        self.reg_args_sites = 0
+         self.rodata_const_count = 0
+         self.kept = {}
+         self.preserve_stats = {}
+@@ -3805,15 +3821,34 @@
+                 self.touched = touched.balanced(pending, self.touched)
+         if self.callee_livein:
+             self.callee_unread = livein.unread(pending, map)
++        if self.reg_args and self.callee_regs and self.reg_locals:
++            # every body of one function (its own signature once): each gets
++            # the second entry, whether or not its registers go into locals
++            self.rc_names = {
++                name: rc_params(touched.own_registers(lines)) for name, lines in pending.items()
++                if sum(1 for line in lines if _SIGNATURE.fullmatch(line)) == 1
++                and ("void %s(void)" % name) in lines}
+         counts = {}
+         for s in summaries.values():
+             key = "+".join(sorted(s.preserved)) or ("none: " + s.why if s.why else "none")
+             counts[key] = counts.get(key, 0) + 1
+         self.preserve_stats = dict(sorted(counts.items()))
+ 
++    def _reg_args_for(self, lines):
++        """(name, RegArgs) for x87_locals with --reg-args, else (None, None)."""
++        if not self.rc_names:
++            return None, None
++        name = next((m.group(1) for m in map(_SIGNATURE.fullmatch, lines) if m), None)
++        params = self.rc_names.get(name)
++        if params is None:
++            name = None
++        return name, RegArgs(self.rc_names, params, self.ret_unread_names)
++
+     def finish_function(self, lines, has_fpu):
+         """The passes over a translated body's C text: stack_locals, x87_locals
+         (with the callees preserve.py proved, self.kept), then mem_disp."""
++        rc_name, rc = self._reg_args_for(lines)
++        rc_body = False
+         if self.stack_locals:
+             out, why, n_slots, n_acc = localise_stack(lines, self.summaries, self.kept, self.ret_deltas,
+                                                       windows=self.arg_windows, carry=self.stack_deltas,
+@@ -3827,7 +3862,8 @@
+         if self.reg_locals or (has_fpu and self.x87_locals):
+             out, why = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS,
+                                     x87=self.x87_locals, regs=self.reg_locals,
+-                                    kept=self.kept, touched=self.touched, unread=self.callee_unread)
++                                    kept=self.kept, touched=self.touched, unread=self.callee_unread, rc=rc)
++            rc_body = why is None and self.reg_locals
+             key = why or "in locals"
+             if why is not None and self.x87_locals and self.reg_locals:
+                 # The x87 stack is what does not fit (more than eight positions
+@@ -3837,9 +3873,10 @@
+                 # in its global (a load and a store around each use).
+                 regs_only, why_regs = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS,
+                                                    x87=False, regs=True, kept=self.kept,
+-                                                   touched=self.touched, unread=self.callee_unread)
++                                                   touched=self.touched, unread=self.callee_unread, rc=rc)
+                 if why_regs is None:
+                     out, key = regs_only, "registers in locals, x87 not: " + why
++                    rc_body = True
+             lines = out
+             self.x87_stats[key] = self.x87_stats.get(key, 0) + 1
+             if self.kept:
+@@ -3853,10 +3890,55 @@
+         if self.ret_unread_names:
+             text, n = elide_ret_pushes(text, self.ret_unread_names)
+             self.ret_unread_sites += n
++        if self.rc_names:
++            text = self._reg_args_text(text, rc_name, rc_body)
+         if self.mem_disp or self.stack_disp:
+             text, n = mem_disp_rewrite(text, stack=self.stack_disp)
+             self.mem_disp_count += n
+         return text
++
++    def _reg_args_text(self, text, name, rc_body):
++        """--reg-args: the other calls of functions with registers in
++        arguments (a caller in memory, a statement x87_locals runs against
++        memory) call them so too, with the globals (RECOMP_ABI_CALL_RC,
++        RECOMP_CALL_RC), and this function gets its second entry: when its
++        body takes the registers as arguments (rc_body), that body is
++        `<name>_rc` and `<name>` the wrapper the dispatch table calls
++        (RECOMP_RC_WRAP); else `<name>_rc` is the wrapper (RECOMP_RC_SHIM)."""
++        names = self.rc_names
++
++        def abi(m):
++            if m.group(2) not in names:
++                return m.group(0)
++            return "RECOMP_ABI_CALL_RC(%s, %s, %s)" % (m.group(1), m.group(2), ", ".join(names[m.group(2)]))
++
++        def bare(m):
++            if m.group(1) not in names:
++                return m.group(0)
++            return "RECOMP_CALL_RC(%s, %s);" % (m.group(1), ", ".join(names[m.group(1)]))
++
++        text = _ABI_CALL.sub(abi, text)
++        text = _BARE_CALL.sub(bare, text)
++        if name is None:
++            return text
++        sig = "void %s(void)" % name
++        params = names[name]
++        rc_sig = rc_signature(name, params)
++        if rc_body:
++            self.reg_args_bodies += 1
++            text = text.replace("\n" + sig + "\n", "\n" + rc_sig + "\n", 1)
++            if text.startswith(sig + "\n"):
++                text = rc_sig + "\n" + text[len(sig) + 1:]
++            self.reg_args_sites += text.count("RECOMP_RC_CALL(") + text.count("_rc(_r_esp") + text.count(
++                "_rc(g_esp")
++            return text.rstrip("\n") + "\n%s { RECOMP_RC_WRAP_%s(%s); }\n" % (sig, rc_mask(params), name)
++        # not in locals: the second entry puts its arguments in the globals
++        return text.rstrip("\n") + "\n%s { %s %s(); return RECOMP_RC_PACK(g_eax, g_esp); }\n" % (
++            rc_sig, " ".join("%s = _a_%s;" % (g, g[2:]) for g in params), name)
++
++    def reg_args_declarations(self):
++        """recomp_funcs.h's lines for --reg-args (x87_locals.reg_args_declarations)."""
++        return reg_args_declarations(self.rc_names) if self.rc_names else []
+ 
+     def _find_used_registers(self, instructions):
+         """Find which 32-bit registers are referenced by any instruction."""
+@@ -4371,6 +4453,10 @@
+             stats["callee_livein"] = {"functions": len(self.translator.callee_unread),
+                                       **{g: sum(1 for u in self.translator.callee_unread.values() if g in u)
+                                          for g in sorted(set().union(*self.translator.callee_unread.values()))}}
++        if getattr(self.translator, "rc_names", None):
++            stats["reg_args"] = {"functions": len(self.translator.rc_names),
++                                 "bodies": self.translator.reg_args_bodies,
++                                 "call_sites": self.translator.reg_args_sites}
+         if getattr(self.translator, "ret_unread", False):
+             stats["ret_unread"] = {"functions": len(self.translator.ret_unread_names),
+                                    "call_sites": self.translator.ret_unread_sites}
+@@ -4404,6 +4490,10 @@
+         for addr, name, _ in translations:
+             decl = self._make_declaration(addr, name)
+             header_lines.append(f"{decl};")
++        if getattr(self.translator, "rc_names", None):
++            header_lines.append("")
++            header_lines.append("/* Registers as arguments (--reg-args): the second entries */")
++            header_lines.extend(self.translator.reg_args_declarations())
+ 
+         if manual_decls:
+             header_lines.append("")
+diff --git a/tools/recomp/x87_locals.py b/tools/recomp/x87_locals.py
+--- a/tools/recomp/x87_locals.py
++++ b/tools/recomp/x87_locals.py
+@@ -460,7 +460,8 @@
+ # ------------------------------------------------------------- the pass
+ 
+ class _Node:
+-    __slots__ = ("first", "last", "code", "kind", "gotos", "terminal", "label", "x87", "keeps", "touch", "skip")
++    __slots__ = ("first", "last", "code", "kind", "gotos", "terminal", "label", "x87", "keeps", "touch", "skip",
++                 "rc")
+ 
+     def __init__(self, first, last):
+         self.first, self.last = first, last
+@@ -469,6 +470,7 @@
+         self.keeps = frozenset()  # a call: the register globals it gives back (preserve.py)
+         self.touch = frozenset()  # a "call": the register globals the callee may touch (touched.py)
+         self.skip = frozenset()   # a direct call: the register globals the callee writes before reading (livein.py)
++        self.rc = None            # a "call" to a function that takes the registers as arguments (reg_args)
+ 
+ 
+ def _body_bounds(lines, macros, undefs):
+@@ -558,7 +560,77 @@
+     return nodes
+ 
+ 
+-def localise_x87(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None):
++class RegArgs:
++    """What --reg-args tells this pass about one body (with regs).
++
++    names: {name: its arguments} of the generated functions that take the
++    integer registers they may touch (with all they call) as C arguments,
++    esp and eax always, in RC_ARGS' order: each is defined as
++    `uint64_t <name>_rc(uint32_t _a_esp, uint32_t _a_eax, ...)`
++    (rc_signature), eax and esp back in one 64-bit value, beside
++    `void <name>(void)`, the entry everything else calls. A direct call to
++    one, where this body has its registers in locals, passes them as
++    arguments instead of writing them back and loading them again.
++    params: when this body is one of them, its arguments; else None.
++    ret_unread: the callees whose return address nothing reads (ret_unread),
++    whose call moves esp only."""
++
++    def __init__(self, names, params=None, ret_unread=frozenset()):
++        self.names = dict(names)
++        self.params = frozenset(params) if params is not None else None
++        self.ret_unread = frozenset(ret_unread)
++
++
++# The arguments a function with registers in arguments may take, in order.
++RC_ARGS = ("g_esp", "g_eax", "g_ecx", "g_edx", "g_ebx", "g_esi", "g_edi")
++
++
++def rc_params(touched):
++    """The arguments of a function that may touch these register globals
++    (None: any)."""
++    return tuple(g for g in RC_ARGS if touched is None or g in touched or g in ("g_esp", "g_eax"))
++
++
++def rc_mask(params):
++    """The name of an argument list: two hex digits, a bit each for ecx, edx,
++    ebx, esi and edi."""
++    return "%02x" % sum(1 << i for i, g in enumerate(RC_ARGS[2:]) if g in params)
++
++
++def rc_signature(name, params):
++    return "uint64_t %s_rc(%s)" % (name, ", ".join("uint32_t _a_%s" % g[2:] for g in params))
++
++
++def reg_args_declarations(names):
++    """recomp_funcs.h's part for --reg-args: each function's second entry,
++    and for each argument list in use the wrapper RECOMP_RC_WRAP_<mask>(fn)
++    that is the body of `void fn(void)`: a call of fn_rc with the globals,
++    eax and esp back to theirs; in code built for size (GCC) a tail call of
++    one function per argument list, recomp_rc_enter_<mask>."""
++    out = [rc_signature(n, p) + ";" for n, p in sorted(names.items())]
++    masks = {}
++    for p in names.values():
++        masks[rc_mask(p)] = p
++    out.append("#if defined(__GNUC__) && defined(__OPTIMIZE_SIZE__) && !defined(RECOMP_RC_INLINE_WRAP)")
++    for m, p in sorted(masks.items()):
++        # weak: one copy in the program, not one in each unit
++        out.append("__attribute__((weak, noinline)) void recomp_rc_enter_%s(uint64_t (*fn)(%s)) {"
++                   % (m, ", ".join("uint32_t" for _ in p)))
++        out.append("    uint64_t _rcv = fn(%s); g_eax = (uint32_t)_rcv; g_esp = (uint32_t)(_rcv >> 32);"
++                   % ", ".join(p))
++        out.append("}")
++        out.append("#define RECOMP_RC_WRAP_%s(fn) recomp_rc_enter_%s(fn##_rc)" % (m, m))
++    out.append("#else")
++    for m, p in sorted(masks.items()):
++        out.append("#define RECOMP_RC_WRAP_%s(fn) RECOMP_CALL_RC(fn, %s)" % (m, ", ".join(p)))
++    out.append("#endif")
++    return out
++_RC_RET = frozenset(("g_eax", "g_esp"))  # what it gives back in its value
++_RC_GPRS = frozenset(RC_ARGS)
++
++
++def localise_x87(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None,
++                 rc=None):
+     """lines: one function as translate_function emits it. Returns (lines,
+     None) with the x87 state (x87) and the registers (regs) in locals,
+     or (lines unchanged, reason). kept (with regs): {callee name: the globals
+@@ -571,9 +643,13 @@
+     {callee name: the register globals it writes on every path before it
+     reads them}, from livein.py; before a plain direct call to it they are
+     not written back (it overwrites them; they are loaded after it as
+-    before)."""
++    before). rc (with regs): a RegArgs, for --reg-args; the body of a
++    function with registers in arguments comes back with its `return;`s
++    giving eax and esp back (RECOMP_RC_PACK) and its first lines taking the
++    arguments, for the caller to give it the signature (rc_signature)."""
+     try:
+-        return _localise(lines, macros, undefs, x87, regs, kept or {}, touched or {}, unread or {}), None
++        return _localise(lines, macros, undefs, x87, regs, kept or {}, touched or {}, unread or {},
++                         rc if regs else None), None
+     except _NotLocal as e:
+         return lines, str(e)
+ 
+@@ -722,7 +798,7 @@
+     return kept.get(m.group(1), frozenset()) if m else frozenset()
+ 
+ 
+-def _localise(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None):
++def _localise(lines, macros, undefs, x87=True, regs=False, kept=None, touched=None, unread=None, rc=None):
+     kept = kept or {}
+     touched = touched or {}
+     unread = unread or {}
+@@ -764,6 +840,9 @@
+             t = _touched_by(n.code, touched, x87) if regs and not leaves else None
+             if t is not None:
+                 n.kind, n.touch = "call", t
++                callee = _DIRECT_CALL.fullmatch(n.code).group(1)
++                if rc is not None and callee in rc.names:
++                    n.rc = callee
+         elif fp or rg:
+             n.kind = "fp"
+         else:
+@@ -794,14 +873,19 @@
+     # The dataflow decides where memory is the truth and where the locals are,
+     # and where it needs a load or a write-back on an edge to make paths agree;
+     # each decision only adds, so rerunning it until none is new terminates.
++    # A function with registers in arguments (reg_args) starts with them in
++    # its locals, not yet in memory; every other function starts from memory.
++    entry = MEM
++    if rc is not None and rc.params is not None:
++        entry = (0, frozenset(), 0, rc.params)
+     plan = _Plan()
+     while True:
+         try:
+-            flow = _flow(nodes, labels, plan, x87, regs, skip)
++            flow = _flow(nodes, labels, plan, x87, regs, skip, entry)
+             break
+         except _Restart:
+             continue
+-    return _emit(lines, lo, hi, nodes, labels, plan, flow, regs)
++    return _emit(lines, lo, hi, nodes, labels, plan, flow, regs, rc, entry, touched)
+ 
+ 
+ # A state is MEM (memory is the truth: nothing is in the locals) or a tuple
+@@ -900,16 +984,19 @@
+     return ends
+ 
+ 
+-def _flow(nodes, labels, plan, x87=True, regs=False, skip=frozenset()):
+-    """The state before and after each node (None where unreachable)."""
++def _flow(nodes, labels, plan, x87=True, regs=False, skip=frozenset(), entry=MEM):
++    """The state before and after each node (None where unreachable). entry:
++    the state at the function's entry (MEM, or the arguments in locals)."""
+     state_in = [None] * len(nodes)
+     state_out = [None] * len(nodes)
+     rewrites, positions, scalars = {}, set(), set()
+     end_state = [None]
+     work = []
+     block_ends, flushes = _block_ends(nodes, labels), {}
++    if not _is_mem(entry):
++        scalars |= entry[3]  # the arguments are locals, whatever the body names
+     if nodes:
+-        state_in[0] = _edge_state(MEM, 0, plan)  # function entry: memory is the truth
++        state_in[0] = _edge_state(entry, 0, plan)  # function entry: memory is the truth, or the arguments
+         work.append(0)
+     while work:
+         x = work.pop()
+@@ -939,6 +1026,8 @@
+         elif n.kind == "call":
+             # a callee that touches only n.touch: those are written back before it
+             # and loaded after it (see _emit), the other locals stay as they were
++            if n.rc and _is_mem(s):
++                s = _LOADED  # registers in arguments: loaded before it (see _emit), passed from the locals
+             if _is_mem(s):
+                 out = _mem(_valid(s) - (n.touch - n.keeps))
+             elif x87 and "x87" in n.touch:
+@@ -947,6 +1036,11 @@
+                 out = (s[0], s[1], s[0], s[3] - n.touch)
+             else:
+                 out = (s[0], s[1], s[2], s[3] - n.touch)
++            if n.rc and not _is_mem(s):
++                # registers in arguments: eax and esp come back in the call's
++                # value, into their locals; memory has the callee's others
++                out = (out[0], out[1], out[2], out[3] | _RC_RET)
++                scalars |= _RC_RET
+         else:  # sync: written back before it (see _emit); memory is the truth after
+             # the locals of the registers a call gives back still hold them
+             out = _mem(n.keeps & (_valid(s) if _is_mem(s) else _REG_KEPT))
+@@ -978,8 +1072,21 @@
+                 positions=positions, scalars=scalars, end_state=end_state[0], x87_seen=x87_seen)
+ 
+ 
+-def _emit(lines, lo, hi, nodes, labels, plan, flow, regs=False):
++def _rc_args(used, params):
++    """The arguments of a call to a function with registers in arguments: each
++    register's local where this body keeps it, else its global."""
++    return ", ".join(_scalar(g) if g in used else g for g in params)
++
++
++_RC_RETURN = re.compile(r"^(\s*)(?:esp \+= (\w+); )?return;(\s*(?:\x01\d+\x02)?\s*)$")
++_RC_TAIL = re.compile(r"^(\s*)((?:g_seh_ebp = ebp; )?)(sub_[0-9A-Fa-f]{8}\w*)\(\); return;(\s*(?:\x01\d+\x02)?\s*)$")
++_RETURN = re.compile(r"\breturn\s*;")
++
++
++def _emit(lines, lo, hi, nodes, labels, plan, flow, regs=False, rc=None, entry=MEM, touched=None):
+     state_in, state_out, rewrites = flow["state_in"], flow["state_out"], flow["rewrites"]
++    rc_self = rc is not None and rc.params is not None
++    mem_return = "return RECOMP_RC_PACK(g_eax, g_esp);"
+     positions, scalars = flow["positions"], flow["scalars"]
+     if not positions and not scalars:
+         raise _NotLocal("nothing to keep in locals")
+@@ -1038,7 +1145,14 @@
+     out.append("    " + " ".join(decls) + " /* the %s of this body (x87_locals) */" % what)
+     out.append("    #define %s do { %s } while (0) /* memory to locals */" % (load_macro, load))
+     note = " /* %s to memory */" % what
+-    if 0 in plan.want_locals:
++    if rc_self:
++        # registers in arguments: the locals from them (and the rest from memory)
++        out.append("    %s; %s /* the arguments to locals (reg_args) */" % (load_macro, " ".join(
++            "%s = _a_%s;" % (_scalar(g), g[2:]) for g in RC_ARGS if g in entry[3])))
++        c = on_edge(entry, 0)
++        if c:
++            out.append("    " + c + note)
++    elif 0 in plan.want_locals:
+         out.append("    " + on_edge(MEM, 0))  # the function entry is an edge from memory
+     cursor = lo
+     for x, n in enumerate(nodes):
+@@ -1054,13 +1168,46 @@
+             if x in plan.rebase:
+                 out.append("    /* x87: paths join here at different depths; memory is current */")
+         else:
+-            if n.kind in ("fp", "rregion") and _is_mem(s):
++            if (n.kind in ("fp", "rregion") or (n.kind == "call" and n.rc)) and _is_mem(s):
+                 out.append(indent + load_from(s))
+-            if n.kind == "sync":
++                if n.kind == "call":
++                    s = _LOADED
++            leave = n.kind == "sync" and rc_self and re.search(r"\breturn\b", n.code)
++            if leave:
++                out.extend(_rc_leave(lines[n.first:n.last + 1], s, n, indent, flush, note, used, touched, rc))
++            elif n.kind == "sync":
+                 f = flush(s, n.skip)
+                 if f:
+                     out.append(indent + f + note)
+-            if n.kind == "call" and not _is_mem(s):
++            if leave:
++                pass
++            elif n.kind == "call" and n.rc and not _is_mem(s):
++                # registers in arguments (reg_args): the others the callee may
++                # touch to memory (x87, SIMD), the integer registers as its
++                # arguments, eax and esp from its value, the rest it may have
++                # changed loaded from memory after it
++                f = " ".join("%s = %s;" % (g, _scalar(g)) for g in _SCALARS
++                             if g in s[3] and g in n.touch and g not in n.skip and g not in rc.names[n.rc])
++                if "x87" in n.touch and s[2] != s[0]:
++                    if not base:
++                        raise _NotLocal("a depth without a base")
++                    f = ("g_fp_top = (int)((%s + %du) & 7u); " % (t, (-s[0]) & 7) + f).strip()
++                if f:
++                    out.append(indent + f + " /* what the callee may touch, to memory */")
++                m = re.match(r"\s*PUSH32\(esp, (0x[0-9A-Fa-f]+u)\); RECOMP_ABI_CALL\((0x[0-9A-Fa-f]+u), (\w+)\);(.*)$",
++                             lines[n.first])
++                if m is None or n.first != n.last:
++                    raise _NotLocal("a direct call of another form")
++                esp = _scalar("g_esp")
++                push = ("%s -= 4; /* return address unread */" % esp if n.rc in rc.ret_unread
++                        else "RECOMP_PUSH32_RET(%s, %s);" % (esp, m.group(1)))
++                out.append("%s%s RECOMP_RC_CALL(%s, %s, %s, %s, %s);%s" % (
++                    indent, push, m.group(2), n.rc, _scalar("g_eax"), esp, _rc_args(used, rc.names[n.rc]), m.group(4)))
++                back = " ".join("%s = %s;" % (_scalar(g), g) for g in _SCALARS
++                                if g in used and g in n.touch and g not in n.keeps and g not in _RC_RET)
++                if back:
++                    out.append(indent + back + " /* and back; the other locals are as they were */")
++            elif n.kind == "call" and not _is_mem(s):
+                 f = " ".join("%s = %s;" % (g, _scalar(g)) for g in _SCALARS
+                              if g in s[3] and g in n.touch and g not in n.skip)
+                 if "x87" in n.touch and s[2] != s[0]:
+@@ -1105,6 +1252,54 @@
+     f = flush(flow["end_state"]) if flow["end_state"] is not None and not _is_mem(flow["end_state"]) else ""
+     if f:
+         out.append("    " + f + note)
++    if rc_self:
++        out.append("    " + mem_return)  # (the end of the body, when it is reached)
+     out.append("    #undef %s" % load_macro[:-2])
+     out.extend(lines[hi:])
++    if rc_self:
++        # what is left (unreachable statements): from memory
++        for i in range(lo, len(out) - len(lines[hi:])):
++            if "return;" in out[i]:
++                code, restore = _protect(out[i])
++                out[i] = restore(_RETURN.sub(mem_return, code))
+     return out
++
++
++def _rc_leave(src, s, n, indent, flush, note, used, touched, rc):
++    """A statement that returns, in a function with registers in arguments
++    (reg_args): `esp += N; return;` gives eax and esp back from their locals
++    (the other registers written back), a tail call of another such function
++    is a call of it that gives back what it gives (the registers it may touch
++    are its arguments; the others written back), and anything else writes
++    everything back and gives back memory's."""
++    code, restore = _protect(src[0]) if len(src) == 1 else (None, None)
++    m = _RC_RETURN.match(code) if code is not None else None
++    if m and not _is_mem(s):
++        out = []
++        f = flush(s, n.skip | _RC_RET)
++        if f:
++            out.append(indent + f + note)
++        esp = _scalar("g_esp")
++        move = "%s += %s; " % (esp, m.group(2)) if m.group(2) else ""
++        out.append(restore("%s%sreturn RECOMP_RC_PACK(%s, %s);%s" % (
++            m.group(1), move, _scalar("g_eax"), esp, m.group(3))))
++        return out
++    m = _RC_TAIL.match(code) if code is not None else None
++    if m and m.group(3) in rc.names:
++        owned = frozenset(rc.names[m.group(3)]) | _RC_RET
++        out = []
++        if not _is_mem(s):
++            f = flush(s, n.skip | owned)
++            if f:
++                out.append(indent + f + note)
++        args = _rc_args(used if not _is_mem(s) else (), rc.names[m.group(3)])
++        out.append(restore("%s%sreturn %s_rc(%s);%s" % (m.group(1), m.group(2), m.group(3), args, m.group(4))))
++        return out
++    out = []
++    f = flush(s, n.skip)
++    if f:
++        out.append(indent + f + note)
++    for line in src:
++        c, r = _protect(line)
++        out.append(r(_RETURN.sub("return RECOMP_RC_PACK(g_eax, g_esp);", c)))
++    return out
+-- 
+2.43.0
+

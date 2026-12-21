@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Mon, 19 Oct 2026 11:14:48 -0400
+Subject: [PATCH] conformance: the parity flag after fcomi, fucomip and ucomiss
+
+Upstream's 2db0a2f and bb2b5c7 lift setp/setnp and cmovp/cmovnp from the
+flag setter, the floating-point compares included. Its parity cases run
+after cmp and test; floating-point equality is where parity matters: an
+unordered compare (either side NaN) sets ZF, PF and CF together, so a == b
+on doubles compiles to `fucomip; setnp; sete; and` and the NaN test is a
+bare setp. These cases run those sequences, and cmovnp after fcomi and
+setp/setnp after ucomiss, on the CPU with NaN operands.
+---
+ tools/conformance/cases.py | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/tools/conformance/cases.py b/tools/conformance/cases.py
+index 2e26746..e2bf174 100644
+--- a/tools/conformance/cases.py
++++ b/tools/conformance/cases.py
+@@ -668,6 +668,27 @@ for _name, _lo, _hi, _se in (
+          "mov word ptr [eax+40], " + _se, "fld tbyte ptr [eax+32]"],
+         [(0.0, 0.0)], "fpu"))
+ 
++# The parity flag after fcomi/fucomi and ucomiss: an unordered compare (NaN)
++# sets ZF, PF and CF, so "a == b" is ZF and not PF -- `setnp; sete; and` --
++# and setp alone is the NaN test.
++CASES += [
++    Case("fpu_fucomip_equal", "a == b after fucomip: setnp, sete, and",
++         ["fld qword ptr [eax+16]", "fld qword ptr [eax]", "fucomip st, st(1)",
++          "fstp st(0)", "setnp cl", "sete al", "and al, cl", "movzx eax, al"],
++         _FP_NAN, "fpu"),
++    Case("fpu_fucomip_unordered", "setp after fucomip is the NaN test",
++         ["fld qword ptr [eax+16]", "fld qword ptr [eax]", "fucomip st, st(1)",
++          "fstp st(0)", "setp al", "movzx eax, al"], _FP_NAN, "fpu"),
++    Case("fpu_fcomi_cmovnp", "cmovnp after fcomi takes the ordered value",
++         ["fld qword ptr [eax+16]", "fld qword ptr [eax]", "fcomi st, st(1)",
++          "fstp st(0)", "fstp st(0)", "mov ecx, 7", "mov edx, 9",
++          "cmovnp ecx, edx", "mov eax, ecx"], _FP_NAN, "fpu"),
++    Case("sse_ucomiss_parity", "setp and setnp after ucomiss",
++         ["movss xmm0, dword ptr [eax]", "ucomiss xmm0, dword ptr [eax+16]",
++          "setnp cl", "setp al", "shl al, 1", "or al, cl", "movzx eax, al"],
++         _SSE, "sse"),
++]
++
+ CASES.append(Case("pushad_popad", "POPAD restores registers and skips saved ESP",
+     ["pushad", "mov eax, 0", "mov ecx, 0", "popad", "add eax, ecx"], _PAIRS))
+ 

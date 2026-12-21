@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Thu, 5 Nov 2026 20:33:04 -0500
+Subject: [PATCH] disasm: a data word naming a frame prologue the sweep stepped
+ over is decoded there
+
+XDK libraries link their data into their own executable section, often at
+its head, and the linear sweep comes out of a run of data out of phase.
+Dead or Alive 3's XPP section opens with a device table; the function its
+word at 0x001E5974 names starts at 0x001E5B0C, right after the table's last
+byte, and the sweep decoded `00 55 8b` (add [ebp - 0x75], dl) across its
+`push ebp ; mov ebp, esp`. _pass_data_ptr_targets takes only instruction
+starts the sweep found, so it dropped the word, the prologue pass never saw
+an instruction at that address either, and the title's call through the
+table found no translated function.
+
+When a data word in no function and no jump table names an address that
+holds `55 8b ec` and is not an instruction start, the pass now decodes there
+(decode_at, which stops where it rejoins the existing stream) before its
+probes. The frame prologue is the one entry shape that does not occur by
+accident, and the probes still have to accept the body. On Dead or Alive 3
+it adds that one function.
+
+Tests: test_data_ptr_prologue_resync.py.
+---
+ tools/disasm/functions.py                     | 13 +++++
+ tools/disasm/test_data_ptr_prologue_resync.py | 51 +++++++++++++++++++
+ 2 files changed, 64 insertions(+)
+ create mode 100644 tools/disasm/test_data_ptr_prologue_resync.py
+
+diff --git a/tools/disasm/functions.py b/tools/disasm/functions.py
+index 5173a76..e7b0710 100644
+--- a/tools/disasm/functions.py
++++ b/tools/disasm/functions.py
+@@ -1292,6 +1292,19 @@ class FunctionDetector:
+                     keys.append((target, upper, None, True, False))
+                 continue
+             j = bisect.bisect_right(starts, target) - 1
++            # A table word naming a frame prologue (push ebp; mov ebp, esp)
++            # the sweep stepped over: XDK
++            # libraries park their data at the head of their own section
++            # (DOA3's XPP: a device table, then at 0x001E5B0C the function
++            # its 0x001E5974 names), and the sweep comes out of the data out
++            # of phase. A data word holding the exact address of a prologue
++            # in a gap is the evidence decode_at is for; the probes below
++            # still have to accept the body.
++            if (target not in self.engine.instructions
++                    and not (j >= 0 and bounds[j][0] < target < bounds[j][1])
++                    and not in_jump_table(target)
++                    and self.image.read_bytes_at_va(target, 3) == b"\x55\x8b\xec"):
++                self.engine.decode_at(target)
+             if (j >= 0 and bounds[j][0] < target < bounds[j][1]) \
+                     or target not in self.engine.instructions \
+                     or self.engine.instructions[target].mnemonic.lower() in ("int3", "nop"):
+diff --git a/tools/disasm/test_data_ptr_prologue_resync.py b/tools/disasm/test_data_ptr_prologue_resync.py
+new file mode 100644
+index 0000000..12773d5
+--- /dev/null
++++ b/tools/disasm/test_data_ptr_prologue_resync.py
+@@ -0,0 +1,51 @@
++"""A data word naming a frame prologue the sweep stepped over still makes an
++entry.
++
++XDK libraries park their data at the head of their own section, and the
++linear sweep comes out of it out of phase. Dead or Alive 3's XPP holds a
++device table and then, at 0x001E5B0C, the function the table's word at
++0x001E5974 names; the sweep decoded `00 55 8b` (add [ebp - 0x75], dl) across
++its `push ebp ; mov ebp, esp`, so _pass_data_ptr_targets, which takes only
++instruction starts the sweep found, dropped it and the title's call through
++the table found no translated function.
++"""
++import struct
++
++from tools.disasm.functions import FunctionDetector
++from tools.disasm.labels import LabelManager
++from tools.disasm.engine import DisasmEngine
++from tools.disasm.test_returning_body_switch import BASE, Image
++from tools.disasm.xrefs import XRefTracker
++
++FN = BASE + 10
++
++
++def _engine(data):
++    image = Image(data)
++    image.section.raw_size = len(data)
++    engine = DisasmEngine(image)
++    engine.linear_sweep(image.section)
++    engine.resync_jump_tables()
++    return engine, image
++
++
++def _image():
++    # +0: the entry point: xor eax, eax ; ret ; then data, no padding
++    # +3: 00, +4: the table: FN (0a 00 01 00), +8: c0 00: the sweep reads add [edx], cl ;
++    #     add [eax], eax ; add al, al ; then 00 55 8b (add [ebp - 0x75], dl) over FN
++    # +10: FN: push ebp ; mov ebp, esp ; xor eax, eax ; pop ebp ; ret
++    data = b"\x33\xc0\xc3\x00" + struct.pack("<I", FN) + b"\xc0\x00"
++    data += b"\x55\x8b\xec\x33\xc0\x5d\xc3"
++    return data + b"\xcc" * 19
++
++
++def test_the_sweep_steps_over_the_prologue():
++    engine, _ = _engine(_image())
++    assert FN not in engine.instructions
++
++
++def test_the_table_word_makes_an_entry_there():
++    engine, image = _engine(_image())
++    det = FunctionDetector(engine, image, XRefTracker(), LabelManager())
++    det.detect_all([image.section])
++    assert FN in det.functions or FN in det._alias_entries
+-- 
+2.43.0
+

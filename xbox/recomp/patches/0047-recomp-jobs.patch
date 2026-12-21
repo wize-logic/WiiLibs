@@ -1,0 +1,854 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Tue, 3 Nov 2026 14:25:20 -0500
+Subject: [PATCH] recomp: --jobs runs the per-function passes in worker
+ processes
+
+A title's recompile is almost all Python on one core: on Halo (6,843
+functions) the recomp stage took 9.5 minutes, of which the discovery
+passes 1.5, translate_function 0.5, analyse_pending 4 and finish_function
+3.5, while the C it writes compiles in a minute on 24 cores.
+
+Most of that is per function. The whole-program analyses (the discovery
+passes' fixpoints, preserve.py's, livein.py's, touched.py's and
+ret_unread's) read summaries, and the summaries come from a reading of each
+body on its own: preserve.py's parse, livein.py's steps, touched.py's
+names, stack_locals' ret_deltas and the frame walk arg_windows and
+ret_unread both make (the same walk, with the same arguments, made twice;
+frame_reach now makes it once for both). Those readings, translate_function
+and finish_function, and the discovery passes' decoding of every function
+(the jump-table scan, and the test that rules a function out of
+_extend_over_trailing_tables, which reads only that function's range) now
+go through jobs.py's jobs_map: forked workers, which inherit the analyses'
+state instead of having it pickled, and hand back their results in the
+items' order. The fixpoints themselves stay serial.
+
+The output does not depend on the job count. A worker hands back what each
+function added to the batch's accumulators (the lifter's referenced_calls
+and unimplemented, finish_function's tallies) on its own, and the parent
+folds them in function order, so every dict has its keys in the order a
+serial run inserts them (the header, the stub file and summary.json follow
+that order). test_jobs.py compares a serial batch with two and three jobs,
+file for file, with and without the whole-program passes; on Halo the gen/
+folder and summary.json are byte-identical to a serial run's, and the
+stage takes 2.5 minutes on 24 cores (translation 483 s -> 91 s, loading
+88 s -> 58 s).
+
+--jobs N (-j): the default is $XBOXRECOMP_JOBS, else the CPUs the process
+may use; 1 runs serially, as before. Fewer than 256 items run in the
+process. Needs fork (Linux, macOS); elsewhere the work runs serially.
+---
+ tools/recomp/__main__.py     |   8 ++
+ tools/recomp/jobs.py         |  62 ++++++++++
+ tools/recomp/livein.py       |  18 ++-
+ tools/recomp/preserve.py     |  24 ++--
+ tools/recomp/stack_locals.py | 100 +++++++++-------
+ tools/recomp/test_jobs.py    |  69 +++++++++++
+ tools/recomp/touched.py      |  11 +-
+ tools/recomp/translator.py   | 214 ++++++++++++++++++++++++++++-------
+ 8 files changed, 406 insertions(+), 100 deletions(-)
+ create mode 100644 tools/recomp/jobs.py
+ create mode 100644 tools/recomp/test_jobs.py
+
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+index f8fa3b6..0dd0089 100644
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -13,6 +13,7 @@ Options:
+     --game-only             Only translate game_engine + game_vtable + unknown functions
+     --all                   Translate all functions (including RW, CRT, XDK)
+     -n, --max-funcs N       Maximum number of functions to translate
++    -j, --jobs N            Worker processes for the per-function passes (default: CPU count)
+     -v, --verbose           Verbose output
+     --list-categories       List available function categories and counts
+     --header                Generate C header with forward declarations
+@@ -26,6 +27,7 @@ import time
+ 
+ from . import config
+ from .translator import BatchTranslator
++from .jobs import default_jobs
+ from .output import write_summary, print_stats, generate_header
+ 
+ 
+@@ -215,6 +217,11 @@ def main():
+                         help="Generate C header file")
+     parser.add_argument("--split", type=int, metavar="N",
+                         help="Split output into files of N functions each")
++    parser.add_argument("-j", "--jobs", type=int, metavar="N", default=None,
++                        help="Worker processes for the per-function "
++                             "passes (default: $XBOXRECOMP_JOBS, else the "
++                             "CPU count; 1 runs serially). The output is the "
++                             "same for any count")
+     parser.add_argument("--gen-dir",
+                         help="Output dir for split generated files "
+                              "(default: src/game/recomp/gen)")
+@@ -426,6 +433,7 @@ def main():
+     t0 = time.time()
+ 
+     translator = BatchTranslator(
++        jobs=args.jobs if args.jobs is not None else default_jobs(),
+         xbe_path=args.xbe_path,
+         func_json_path=data_files["functions"],
+         labels_json_path=data_files.get("labels"),
+diff --git a/tools/recomp/jobs.py b/tools/recomp/jobs.py
+new file mode 100644
+index 0000000..cdb1ca1
+--- /dev/null
++++ b/tools/recomp/jobs.py
+@@ -0,0 +1,62 @@
++"""--jobs: per-item work in forked worker processes, with the results in order.
++
++The recompiler's stages are whole-program analyses with per-function work
++around them. jobs_map(jobs)(fn, items) runs the per-function part in forked
++workers: the fork hands each one the state the analyses built without
++pickling it (fn need not be picklable either), and only the results come back,
++in the order of the items, so a caller that folds them in that order gets what
++a serial run gets.
++"""
++
++import os
++
++_JOB_WORK = None           # (fn, items) while a pool runs; the workers inherit it
++_JOBS_MIN_ITEMS = 256      # fewer items than this are not worth the fork
++
++
++def default_jobs():
++    """The worker count when none is given: $XBOXRECOMP_JOBS, else the CPUs
++    this process may use."""
++    value = os.environ.get("XBOXRECOMP_JOBS", "").strip()
++    if value:
++        return max(1, int(value))
++    try:
++        return max(1, len(os.sched_getaffinity(0)))
++    except (AttributeError, OSError):
++        return max(1, os.cpu_count() or 1)
++
++
++def _job_spans(n, jobs):
++    """Contiguous [lo, hi) spans of n items, several per job so a run of large
++    functions does not leave the other workers idle."""
++    size = max(1, -(-n // (jobs * 8)))
++    return [(lo, min(n, lo + size)) for lo in range(0, n, size)]
++
++
++def _job_span(span):
++    fn, items = _JOB_WORK
++    return [fn(item) for item in items[span[0]:span[1]]]
++
++
++def jobs_map(jobs):
++    """map(fn, items) -> [fn(item) for item in items], run in `jobs` forked
++    processes when there are enough items (and fork exists); fn need not be
++    picklable, its results must be."""
++    def run(fn, items):
++        global _JOB_WORK
++        items = list(items)
++        if jobs <= 1 or len(items) < _JOBS_MIN_ITEMS:
++            return [fn(item) for item in items]
++        import multiprocessing
++        try:
++            ctx = multiprocessing.get_context("fork")
++        except ValueError:
++            return [fn(item) for item in items]
++        _JOB_WORK = (fn, items)
++        try:
++            with ctx.Pool(min(jobs, len(items))) as pool:
++                return [r for part in pool.imap(_job_span, _job_spans(len(items), jobs))
++                        for r in part]
++        finally:
++            _JOB_WORK = None
++    return run
+diff --git a/tools/recomp/livein.py b/tools/recomp/livein.py
+index 53b9112..9db5dff 100644
+--- a/tools/recomp/livein.py
++++ b/tools/recomp/livein.py
+@@ -268,14 +268,16 @@ def _live_in(steps, labels, mw, li):
+     return lin[0]
+ 
+ 
+-def analyse(functions):
++def analyse(functions, map=None):
+     """functions: {C name: lines of the function as translate_function makes
+     them}. Returns {C name: (the register globals it may read before writing
+-    them, those it writes on every path to a return)}, with all it calls."""
++    them, those it writes on every path to a return)}, with all it calls.
++    map(fn, items) -> [fn(item) ...] reads the bodies (default: here)."""
+     names = set(functions)
++    order = list(functions)
++    fn = lambda name: _steps(functions[name], names)
+     steps = {}
+-    for name, lines in functions.items():
+-        s = _steps(lines, names)
++    for name, s in zip(order, (map or _serial_map)(fn, order)):
+         if s is not None:
+             steps[name] = s
+     callers = {}
+@@ -307,12 +309,16 @@ def analyse(functions):
+     return {n: (regs(li[n]), regs(mw[n])) for n in steps}
+ 
+ 
+-def unread(functions):
++def _serial_map(fn, items):
++    return [fn(item) for item in items]
++
++
++def unread(functions, map=None):
+     """{C name: the register globals it writes on every path to a return and
+     never reads before (analyse)}: a caller need not write them back before a
+     call to it. Functions with none are left out."""
+     out = {}
+-    for n, (reads, writes) in analyse(functions).items():
++    for n, (reads, writes) in analyse(functions, map).items():
+         u = writes - reads
+         if u:
+             out[n] = u
+diff --git a/tools/recomp/preserve.py b/tools/recomp/preserve.py
+index 63c7219..47e51a8 100644
+--- a/tools/recomp/preserve.py
++++ b/tools/recomp/preserve.py
+@@ -690,15 +690,25 @@ def _fixpoint(order, callers, init, update, limit):
+     return cur
+ 
+ 
+-def analyse(functions):
++def _parse_or_why(lines):
++    try:
++        return True, _parse(lines)
++    except _NotLocal as e:
++        return False, str(e)
++
++
++def analyse(functions, map=None):
+     """functions: {C name: lines of the function as translate_function makes
+-    them, before x87_locals}. Returns {C name: Summary}."""
++    them, before x87_locals}. Returns {C name: Summary}. map(fn, items) ->
++    [fn(item) ...] parses the bodies (default: here)."""
+     parsed, failed = {}, {}
+-    for name, lines in functions.items():
+-        try:
+-            parsed[name] = _parse(lines)
+-        except _NotLocal as e:
+-            failed[name] = str(e)
++    order = list(functions)
++    fn = lambda name: _parse_or_why(functions[name])
++    for name, (ok, got) in zip(order, (map or (lambda f, items: [f(i) for i in items]))(fn, order)):
++        if ok:
++            parsed[name] = got
++        else:
++            failed[name] = got
+     callers = {}
+     for name, lines in functions.items():
+         text = "\n".join(lines)
+diff --git a/tools/recomp/stack_locals.py b/tools/recomp/stack_locals.py
+index f3c1f7b..40af9b3 100644
+--- a/tools/recomp/stack_locals.py
++++ b/tools/recomp/stack_locals.py
+@@ -212,7 +212,7 @@ _ESP_SET_EXACT = re.compile(r"\b" + "(?:g_)?" + r"esp\s*=(?!=)(?!\s*(?:g_)?esp\b
+                             r"POP32\(\s*esp\s*,\s*esp\s*\)")
+ 
+ 
+-def ret_deltas(functions, exact=False):
++def ret_deltas(functions, exact=False, map=None):
+     """{name: esp after its return minus esp at its entry} for each function
+     whose every return is a `ret` (esp += 4 + n; return) with the same n and
+     which sets esp only from esp or ebp (its frame): by the calling convention
+@@ -221,24 +221,24 @@ def ret_deltas(functions, exact=False):
+     (after an indirect call), for its callers. A function that moves its
+     caller's esp (_alloca's probe, the SEH prolog) sets esp from another
+     register or from memory, and gets nothing. exact (--stack-deltas): a
+-    function that moves esp by a constant (`esp = esp - 0x14`) counts too."""
++    function that moves esp by a constant (`esp = esp - 0x14`) counts too.
++    map(fn, items) -> [fn(item) ...] reads the bodies (default: here)."""
+     esp_set = _ESP_SET_EXACT if exact else _ESP_SET
+-    out = {}
+-    for name, lines in functions.items():
+-        ks, ok = set(), True
+-        for line in lines:
++
++    def delta(name):
++        ks = set()
++        for line in functions[name]:
+             if "return;" in line:
+                 m = _RET.search(line)
+                 if not m:
+-                    ok = False
+-                    break
++                    return None
+                 ks.add(int(m.group(1)))
+             elif esp_set.search(_protect(line)[0]):
+-                ok = False
+-                break
+-        if ok and len(ks) == 1:
+-            out[name] = ks.pop()
+-    return out
++                return None
++        return ks.pop() if len(ks) == 1 else None
++
++    names = list(functions)
++    return {name: d for name, d in zip(names, (map or _serial_map)(delta, names)) if d is not None}
+ 
+ 
+ def _num(text):
+@@ -893,26 +893,50 @@ def localise_stack(lines, summaries=None, kept=None, deltas=None, min_accesses=2
+ _TAIL = re.compile(r"\bRECOMP_ITAIL\b|return; /\* (?:manual )?tail jmp|return; /\* fallthrough")
+ 
+ 
+-def arg_windows(functions, summaries=None, kept=None, deltas=None, carry=False, frames=None):
++def frame_reach(lines, summaries=None, kept=None, deltas=None, carry=False, frames=None):
++    """What arg_windows and ret_unread read of one function's walk: (how many
++    bytes above its entry esp its own accesses reach, whether they touch the
++    four at its entry esp, its call sites, its aligned frames' bands), or None
++    when the walk does not follow it to the end, it is given an address in its
++    arguments' part of the frame to pass on, or it leaves by a tail jump."""
++    if any(_TAIL.search(line) for line in lines):
++        return None
++    try:
++        walk = _analyse(lines, summaries or {}, kept or {}, deltas or {}, None, carry, frames or Frames())[0]
++    except _NotLocal:
++        return None
++    if walk.args_aliased or walk.args_escape:
++        return None
++    own = max([4] + [a.o + a.size for a in walk.accesses if a.o + a.size > 0])
++    reads = any(a.o < 4 and a.o + a.size > 0 for a in walk.accesses)
++    return own, reads, walk.call_sites, walk.bands
++
++
++def frame_reaches(functions, summaries=None, kept=None, deltas=None, carry=False, frames=None, map=None):
++    """{name: frame_reach(...)} of every function, with map(fn, items) -> [fn(item) ...]
++    (the default runs them here; the batch passes one that runs them in worker
++    processes, each body's walk being its own)."""
++    names = list(functions)
++    fn = lambda name: frame_reach(functions[name], summaries, kept, deltas, carry, frames)
++    return dict(zip(names, (map or _serial_map)(fn, names)))
++
++
++def _serial_map(fn, items):
++    return [fn(item) for item in items]
++
++
++def arg_windows(functions, summaries=None, kept=None, deltas=None, carry=False, frames=None, reach=None):
+     """{name: how many bytes above its entry esp the function may read or
+     write} -- its return address and the stack arguments its own accesses
+     name -- for each function the walk follows to the end, that is given no
+     address in its arguments' part of the frame to pass on, reads no frame
+     through an inherited ebp and leaves by no tail jump. A caller whose call
+     gives it no frame address then knows the callee cannot reach the slots
+-    above that: they stay in their locals across the call."""
+-    out = {}
+-    for name, lines in functions.items():
+-        if any(_TAIL.search(line) for line in lines):
+-            continue
+-        try:
+-            walk = _analyse(lines, summaries or {}, kept or {}, deltas or {}, None, carry, frames or Frames())[0]
+-        except _NotLocal:
+-            continue
+-        if walk.args_aliased or walk.args_escape:
+-            continue
+-        out[name] = max([4] + [a.o + a.size for a in walk.accesses if a.o + a.size > 0])
+-    return out
++    above that: they stay in their locals across the call. reach: frame_reaches'
++    answer for the same arguments, when the caller has it."""
++    if reach is None:
++        reach = frame_reaches(functions, summaries, kept, deltas, carry, frames)
++    return {name: r[0] for name, r in reach.items() if r is not None}
+ 
+ 
+ # How far above its entry esp a function's reach may go before ret_unread
+@@ -921,7 +945,7 @@ def arg_windows(functions, summaries=None, kept=None, deltas=None, carry=False,
+ _REACH_CAP = 0x10000
+ 
+ 
+-def ret_unread(functions, summaries=None, kept=None, deltas=None, carry=False, frames=None):
++def ret_unread(functions, summaries=None, kept=None, deltas=None, carry=False, frames=None, reach=None):
+     """The names of the functions that neither read nor write their return
+     address, nor does anything they call: a direct call to one need not
+     store it (--ret-unread). x86's `call` pushes the address of the next
+@@ -948,20 +972,12 @@ def ret_unread(functions, summaries=None, kept=None, deltas=None, carry=False, f
+     slot below a caller's esp after a call returns (the dead frame), and
+     nothing that is not guest code needs the return addresses on the stack
+     (a stack walk for a crash report or a frozen thread finds fewer of them:
+-    the calls to these functions leave the slot as it was)."""
+-    info = {}
+-    for name, lines in functions.items():
+-        if any(_TAIL.search(line) for line in lines):
+-            continue
+-        try:
+-            walk = _analyse(lines, summaries or {}, kept or {}, deltas or {}, None, carry, frames or Frames())[0]
+-        except _NotLocal:
+-            continue
+-        if walk.args_aliased or walk.args_escape:
+-            continue
+-        own = max([4] + [a.o + a.size for a in walk.accesses if a.o + a.size > 0])
+-        reads = any(a.o < 4 and a.o + a.size > 0 for a in walk.accesses)
+-        info[name] = (own, reads, walk.call_sites, walk.bands)
++    the calls to these functions leave the slot as it was).
++
++    reach: frame_reaches' answer for the same arguments, when the caller has it."""
++    if reach is None:
++        reach = frame_reaches(functions, summaries, kept, deltas, carry, frames)
++    info = {name: r for name, r in reach.items() if r is not None}
+ 
+     reach = {n: v[0] for n, v in info.items()}
+ 
+diff --git a/tools/recomp/test_jobs.py b/tools/recomp/test_jobs.py
+new file mode 100644
+index 0000000..429b4cf
+--- /dev/null
++++ b/tools/recomp/test_jobs.py
+@@ -0,0 +1,69 @@
++"""--jobs: the per-function passes run in worker processes, and the output is
++byte for byte what a serial run writes (the C files, the header, the stubs,
++summary's tallies), whatever the job count."""
++
++import json
++import os
++
++import pytest
++
++from . import config
++from . import jobs as jobs_module
++from . import translator as translator_module
++from .test_interior_targets import BASE, FUNCTIONS, image
++from .translator import BatchTranslator
++
++
++@pytest.fixture(autouse=True)
++def layout(monkeypatch):
++    monkeypatch.setattr(config, "_SECTIONS", [
++        config.Section(".text", BASE, 0x400, 0, 0x400, True),
++    ])
++    # the fixture is small: divide it anyway
++    monkeypatch.setattr(jobs_module, "_JOBS_MIN_ITEMS", 1)
++
++
++def _run(tmp_path, jobs, whole_program):
++    xbe = tmp_path / "synthetic.xbe"
++    functions = tmp_path / "functions.json"
++    xbe.write_bytes(image())
++    functions.write_text(json.dumps([
++        {"start": hex(start), "end": hex(end), "detection_method": method, "section": ".text"}
++        for start, end, method in FUNCTIONS]), encoding="utf-8")
++    batch = BatchTranslator(str(xbe), str(functions), jobs=jobs)
++    t = batch.translator
++    if whole_program:
++        # every body Pending: finish_function runs after analyse_pending
++        for flag in ("x87_locals", "reg_locals", "keep_preserved", "callee_regs", "x87_balanced",
++                     "callee_livein", "stack_locals", "stack_deltas", "stack_reach", "ret_unread",
++                     "rodata_consts", "mem_disp", "stack_disp"):
++            setattr(t, flag, True)
++    gen = tmp_path / f"gen{jobs}"
++    stats = batch.translate_batch_split(batch.get_functions_by_category(), str(gen),
++                                        chunk_size=3, runtime_header="none")
++    files = {name: (gen / name).read_bytes() for name in sorted(os.listdir(gen))}
++    stats.pop("files", None)
++    counters = {name: getattr(t, name) for name in translator_module._FINISH_COUNTERS}
++    return files, json.dumps(stats), counters, list(t.lifter.referenced_calls.items())
++
++
++@pytest.mark.parametrize("whole_program", [False, True])
++def test_jobs_write_what_a_serial_run_writes(tmp_path, whole_program):
++    serial = _run(tmp_path, 1, whole_program)
++    assert len(serial[0]) > 3
++    for jobs in (2, 3):
++        assert _run(tmp_path, jobs, whole_program) == serial
++
++
++def test_default_jobs_reads_the_environment(monkeypatch):
++    monkeypatch.setenv("XBOXRECOMP_JOBS", "5")
++    assert jobs_module.default_jobs() == 5
++    monkeypatch.delenv("XBOXRECOMP_JOBS")
++    assert jobs_module.default_jobs() >= 1
++
++
++def test_spans_cover_every_item_once():
++    for n in (1, 7, 100, 6843):
++        for jobs in (1, 3, 24):
++            spans = jobs_module._job_spans(n, jobs)
++            assert [i for lo, hi in spans for i in range(lo, hi)] == list(range(n))
+diff --git a/tools/recomp/touched.py b/tools/recomp/touched.py
+index 91a5cd8..62b3f68 100644
+--- a/tools/recomp/touched.py
++++ b/tools/recomp/touched.py
+@@ -85,16 +85,17 @@ def _of(text, names):
+     return regs, calls, unknown
+ 
+ 
+-def analyse(functions):
++def analyse(functions, map=None):
+     """functions: {C name: lines of the function as translate_function makes
+     them}. Returns {C name: frozenset of the register globals (and X87) it and
+     its callees may touch} for the functions whose callees are all known; the
+-    others are left out (they may touch everything)."""
++    others are left out (they may touch everything). map(fn, items) ->
++    [fn(item) ...] reads the bodies (default: here)."""
+     names = set(functions)
+     own, calls, unknown = {}, {}, set()
+-    for name, lines in functions.items():
+-        text = _strip("\n".join(lines))
+-        r, c, u = _of(text, names)
++    order = list(functions)
++    read = lambda name: _of(_strip("\n".join(functions[name])), names)
++    for name, (r, c, u) in zip(order, (map or (lambda f, items: [f(i) for i in items]))(read, order)):
+         own[name], calls[name] = r, c - {name}
+         if u:
+             unknown.add(name)
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 75772c2..8ce1ecb 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -18,6 +18,7 @@ import os
+ import re
+ import struct
+ import sys
++import time
+ 
+ # Import the functions, not the VA constants: configure_from_xbe() rebinds those
+ # at startup, so a by-value import would freeze the fallback layout.
+@@ -31,7 +32,8 @@ from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
+                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
+                      detect_setjmp_helpers, _func_ident, _operand_width)
+ from .x87_locals import localise_x87
+-from .stack_locals import localise_stack, ret_deltas, arg_windows, alloca_probes, Frames, ret_unread, \
++from .jobs import jobs_map
++from .stack_locals import localise_stack, ret_deltas, arg_windows, frame_reaches, alloca_probes, Frames, ret_unread, \
+     elide_ret_pushes
+ from . import preserve
+ from . import touched
+@@ -479,6 +481,25 @@ def _mark_back_edges(bb, stmts):
+     return stmts if out is None else out
+ 
+ 
++# --jobs: the per-function work runs in worker processes.
++#
++# A batch is whole-program analyses with per-function work around them: the
++# discovery passes, then translate_function for each function; analyse_pending,
++# whose summaries start from a reading of each body on its own (preserve.py's
++# parse, livein.py's steps, stack_locals.py's walk); then finish_function for
++# each. The per-function parts run in forked workers: the fork hands each one
++# the state the analyses built without pickling it, and only the results come
++# back. The output must not depend on the job count, so a worker hands back
++# what a function added to the batch's accumulators (the lifter's
++# referenced_calls and unimplemented, finish_function's tallies) on its own,
++# and the parent folds them in function order: the dicts end up with their keys
++# in the order a serial run inserts them, which the header, the stub file and
++# summary.json follow. The fixpoints over the summaries stay serial.
++_FINISH_COUNTERS = ("stack_slots", "stack_accesses", "kept_sites",
++                    "rodata_const_count", "ret_unread_sites", "mem_disp_count")
++_FINISH_TALLIES = ("stack_stats", "x87_stats")
++
++
+ class _AnyOf:
+     """Membership in any of several containers, without merging them."""
+ 
+@@ -501,6 +522,10 @@ class Pending:
+ class FunctionTranslator:
+     """Translates individual x86 functions to C source code."""
+ 
++    # Worker processes for the discovery passes' per-function decoding
++    # (jobs_map); BatchTranslator sets it before the passes run.
++    jobs = 1
++
+     STRONG_ENTRY_METHODS = frozenset({
+         "entry_point", "call_target", "indirect_call_slot",
+         "seed_vtable_thunk", "static_indirect_table",
+@@ -1456,22 +1481,9 @@ class FunctionTranslator:
+         Run after discover_cfg_ownership, which settles translated bounds.
+         """
+         self._extend_over_trailing_tables()
+-        sites = []
+-        for start, info in self.func_db.items():
+-            if start in self.owned_function_starts:
+-                continue
+-            recovered = self._recovered_cfg.get(start)
+-            if recovered:
+-                end = recovered["end"]
+-                instructions = recovered["instructions"]
+-                known = recovered["jump_tables"]
+-            else:
+-                end = info.get("end", start)
+-                raw_bytes = self._read_func_bytes(start, end)
+-                instructions = (
+-                    self.disasm.disassemble_function(raw_bytes, start, end)
+-                    if raw_bytes else [])
+-                known = {}
++
++        def indexed_jumps(instructions, known):
++            out = []
+             for insn in instructions:
+                 if (insn.mnemonic != "jmp" or insn.jump_target
+                         or not insn.operands
+@@ -1481,7 +1493,33 @@ class FunctionTranslator:
+                 if operand.mem_disp in known:
+                     continue  # recovered as an in-function switch
+                 if operand.mem_index and not operand.mem_base:
+-                    sites.append((start, end, operand.mem_disp))
++                    out.append(operand.mem_disp)
++            return out
++
++        def decoded_jumps(start):
++            end = self.func_db[start].get("end", start)
++            raw_bytes = self._read_func_bytes(start, end)
++            return indexed_jumps(
++                self.disasm.disassemble_function(raw_bytes, start, end)
++                if raw_bytes else [], {})
++
++        # the functions not recovered are decoded from their bytes (in jobs)
++        plain = [start for start in self.func_db
++                 if start not in self.owned_function_starts
++                 and not self._recovered_cfg.get(start)]
++        plain = dict(zip(plain, jobs_map(self.jobs)(decoded_jumps, plain)))
++        sites = []
++        for start, info in self.func_db.items():
++            if start in self.owned_function_starts:
++                continue
++            recovered = self._recovered_cfg.get(start)
++            if recovered:
++                end = recovered["end"]
++                tables = indexed_jumps(recovered["instructions"], recovered["jump_tables"])
++            else:
++                end = info.get("end", start)
++                tables = plain[start]
++            sites.extend((start, end, table) for table in tables)
+ 
+         # A table ends where the next indexed jump's table begins.
+         tables = sorted({table for _, _, table in sites})
+@@ -1552,9 +1590,17 @@ class FunctionTranslator:
+         bounds = sorted(
+             addr for addr, info in self.func_db.items()
+             if info.get("detection_method") != "tail_jump_alias")
++        # Which functions have an indexed jump into their gap reads only each
++        # function's own range, which no iteration below but its own changes:
++        # decided for all of them first (in jobs), the rest is as it was.
++        todo = [start for start in bounds
++                if start not in self.owned_function_starts
++                and start not in self._recovered_cfg]
++        hopeful = {start for start, ok in zip(todo, jobs_map(self.jobs)(
++            lambda start: self._trailing_table_gap(start, bounds) is not None, todo)) if ok}
+         for start in bounds:
+             if (start in self.owned_function_starts
+-                    or start in self._recovered_cfg):
++                    or start in self._recovered_cfg or start not in hopeful):
+                 continue
+             extent = self._trailing_table_extent(start, bounds)
+             if extent is None:
+@@ -1580,6 +1626,22 @@ class FunctionTranslator:
+ 
+         bounds lists the sorted non-alias starts that limit the gap.
+         """
++        gap = self._trailing_table_gap(start, bounds)
++        if gap is None:
++            return None
++        end, upper = gap
++        recovered = self._recover_cfg(start, upper, set(), set())
++        if recovered is None or not recovered[1]:
++            return None
++        instructions, jump_tables, _ = recovered
++        new_end = max(insn.end_address for insn in instructions)
++        if new_end <= end or not self._arm_is_whole(start, instructions):
++            return None
++        return instructions, jump_tables
++
++    def _trailing_table_gap(self, start, bounds):
++        """(end, upper) when start's own range holds an indexed jump through a
++        table in the gap after it, up to the next of bounds; else None."""
+         end = self.func_db[start].get("end", start)
+         following = bisect.bisect_right(bounds, start)
+         if following >= len(bounds) or bounds[following] <= end:
+@@ -1600,14 +1662,7 @@ class FunctionTranslator:
+                 for insn in self.disasm.disassemble_function(
+                     raw_bytes, start, end)):
+             return None
+-        recovered = self._recover_cfg(start, upper, set(), set())
+-        if recovered is None or not recovered[1]:
+-            return None
+-        instructions, jump_tables, _ = recovered
+-        new_end = max(insn.end_address for insn in instructions)
+-        if new_end <= end or not self._arm_is_whole(start, instructions):
+-            return None
+-        return instructions, jump_tables
++        return end, upper
+ 
+     def _arm_is_whole(self, target, instructions):
+         """Return whether a recovered arm can run as a function of its own.
+@@ -3721,29 +3776,35 @@ class FunctionTranslator:
+             return Pending(lines, has_fpu)
+         return self.finish_function(lines, has_fpu)
+ 
+-    def analyse_pending(self, pending):
++    def analyse_pending(self, pending, map=None):
+         """What finish_function needs to know of the whole program: preserve.py's
+         summaries, and with the options that need them each callee's esp effect,
+-        reach and registers. pending: {name: lines} of every Pending body."""
+-        summaries = preserve.analyse(pending)
++        reach and registers. pending: {name: lines} of every Pending body.
++        map(fn, items) -> [fn(item) ...] runs the per-body readings (jobs_map)."""
++        summaries = preserve.analyse(pending, map)
+         self.kept = preserve.preserved_by_name(summaries)
+         self.summaries = summaries
+         if self.stack_locals:
+-            self.ret_deltas = ret_deltas(pending, exact=self.stack_deltas)
++            self.ret_deltas = ret_deltas(pending, exact=self.stack_deltas, map=map)
+             self.stack_frames = Frames(self.stack_icall, self.stack_align,
+                                        alloca_probes(pending) if self.stack_alloca else (), self.stack_saves)
++            # one walk of each body serves both
++            reach = (frame_reaches(pending, summaries, self.kept, self.ret_deltas, carry=self.stack_deltas,
++                                   frames=self.stack_frames, map=map)
++                     if self.stack_reach or self.ret_unread else None)
+             if self.stack_reach:
+                 self.arg_windows = arg_windows(pending, summaries, self.kept, self.ret_deltas,
+-                                               carry=self.stack_deltas, frames=self.stack_frames)
++                                               carry=self.stack_deltas, frames=self.stack_frames, reach=reach)
+             if self.ret_unread:
+                 self.ret_unread_names = frozenset(ret_unread(pending, summaries, self.kept, self.ret_deltas,
+-                                                             carry=self.stack_deltas, frames=self.stack_frames))
++                                                             carry=self.stack_deltas, frames=self.stack_frames,
++                                                             reach=reach))
+         if self.callee_regs:
+-            self.touched = touched.analyse(pending)
++            self.touched = touched.analyse(pending, map)
+             if self.x87_balanced:
+                 self.touched = touched.balanced(pending, self.touched)
+         if self.callee_livein:
+-            self.callee_unread = livein.unread(pending)
++            self.callee_unread = livein.unread(pending, map)
+         counts = {}
+         for s in summaries.values():
+             key = "+".join(sorted(s.preserved)) or ("none: " + s.why if s.why else "none")
+@@ -3836,6 +3897,9 @@ class BatchTranslator:
+     """Translates multiple functions and writes C source files."""
+ 
+     entry_stubs = False     # --entry-stubs; see translate_batch_split
++    # Worker processes for translate_batch_split's per-function passes (see
++    # jobs_map); the output is the same for any count.
++    jobs = 1
+ 
+     def __init__(self, xbe_path, func_json_path, labels_json_path=None,
+                  identified_json_path=None, abi_json_path=None,
+@@ -3843,13 +3907,14 @@ class BatchTranslator:
+                  trace_functions=None, force_returns=None,
+                  coalesce_json_paths=None, protected_function_starts=None,
+                  icall_sites_json_path=None, back_edge_yield=False,
+-                 entry_stubs=False):
++                 entry_stubs=False, jobs=1):
+         """back_edge_yield: RECOMP_BACK_EDGE at every loop back edge
+         (--back-edge-yield; off by default). entry_stubs: an unresolved
+         target inside a function enters a copy of it (--entry-stubs)."""
+         self.xbe_path = xbe_path
+         self.back_edge_yield = back_edge_yield
+         self.entry_stubs = entry_stubs
++        self.jobs = jobs
+         # Per-site indirect-call targets. A saturated site reached more
+         # targets than the runtime records, so it is never guarded.
+         self.icall_sites = {}
+@@ -3910,6 +3975,7 @@ class BatchTranslator:
+             trace_functions=trace_functions,
+             force_returns=force_returns, icall_sites=self.icall_sites)
+         self.translator.back_edge_yield = self.back_edge_yield
++        self.translator.jobs = jobs
+         self.translator.protected_function_starts = set(
+             protected_function_starts or ())
+         for explicit_helper in (seh_prolog, seh_epilog):
+@@ -4119,9 +4185,51 @@ class BatchTranslator:
+         pending = {name: code.lines for _, name, code in translations if isinstance(code, Pending)}
+         if not pending:
+             return translations
+-        t.analyse_pending(pending)
+-        return [(addr, name, t.finish_function(code.lines, code.has_fpu)
+-                 if isinstance(code, Pending) else code)
++        jobs = getattr(self, "jobs", 1)
++        t0 = time.time()
++        t.analyse_pending(pending, jobs_map(jobs))
++        t1 = time.time()
++        if jobs <= 1:
++            done = [(addr, name, t.finish_function(code.lines, code.has_fpu)
++                     if isinstance(code, Pending) else code)
++                    for addr, name, code in translations]
++        else:
++            done = self._finish_in_jobs(translations, jobs)
++        print(f"  whole-program analyses {t1 - t0:.1f}s, bodies finished in "
++              f"{time.time() - t1:.1f}s", file=sys.stderr)
++        return done
++
++    def _finish_in_jobs(self, translations, jobs):
++        t = self.translator
++
++        def finish(code):
++            # this body's tallies alone (in a worker: its own copy of t)
++            for attr in _FINISH_COUNTERS:
++                setattr(t, attr, 0)
++            for attr in _FINISH_TALLIES:
++                setattr(t, attr, {})
++            text = t.finish_function(code.lines, code.has_fpu)
++            return (text, tuple(getattr(t, a) for a in _FINISH_COUNTERS),
++                    tuple(getattr(t, a) for a in _FINISH_TALLIES))
++
++        saved = ({a: getattr(t, a) for a in _FINISH_COUNTERS},
++                 {a: getattr(t, a) for a in _FINISH_TALLIES})
++        done = jobs_map(jobs)(finish, [code for _, _, code in translations
++                                       if isinstance(code, Pending)])
++        for a, v in saved[0].items():
++            setattr(t, a, v)
++        for a, v in saved[1].items():
++            setattr(t, a, v)
++        # Folded in function order, as finish_function would have counted them.
++        for _, counters, tallies in done:
++            for attr, n in zip(_FINISH_COUNTERS, counters):
++                setattr(t, attr, getattr(t, attr) + n)
++            for attr, tally in zip(_FINISH_TALLIES, tallies):
++                total = getattr(t, attr)
++                for key, n in tally.items():
++                    total[key] = total.get(key, 0) + n
++        texts = iter(text for text, _, _ in done)
++        return [(addr, name, next(texts) if isinstance(code, Pending) else code)
+                 for addr, name, code in translations]
+ 
+     def translate_batch_split(self, func_list, output_dir, chunk_size=1000,
+@@ -4175,6 +4283,24 @@ class BatchTranslator:
+             "total_lines": 0,
+         }
+ 
++        # With jobs, the bodies are lifted in workers first and their
++        # additions to the lifter's accumulators folded in below, in order.
++        lifter = self.translator.lifter
++        jobs = getattr(self, "jobs", 1)
++        t0 = time.time()
++        done = None
++        if jobs > 1:
++            def lift(item):
++                # this function's additions alone (in a worker: its own lifter)
++                lifter.referenced_calls, lifter.unimplemented = {}, {}
++                code = self.translator.translate_function(*item)
++                return code, lifter.referenced_calls, lifter.unimplemented
++
++            kept = lifter.referenced_calls, lifter.unimplemented
++            done = iter(jobs_map(jobs)(lift, [item for item in func_list
++                                              if item[0] not in manual]))
++            lifter.referenced_calls, lifter.unimplemented = kept
++
+         for i, (addr, func_info) in enumerate(func_list):
+             name = _func_ident(addr, func_info.get("name", f"sub_{addr:08X}"))
+             if verbose and (i % 500 == 0 or i == len(func_list) - 1):
+@@ -4186,7 +4312,13 @@ class BatchTranslator:
+                 manual_decls[addr] = name
+                 continue
+ 
+-            code = self.translator.translate_function(addr, func_info)
++            if done is None:
++                code = self.translator.translate_function(addr, func_info)
++            else:
++                code, referenced, unimplemented = next(done)
++                lifter.referenced_calls.update(referenced)
++                for m, addrs in unimplemented.items():
++                    lifter.unimplemented.setdefault(m, []).extend(addrs)
+             if code:
+                 translations.append((addr, name, code))
+                 stats["translated"] += 1
+@@ -4197,6 +4329,8 @@ class BatchTranslator:
+                 translations.append((addr, name, stub))
+                 stats["failed"] += 1
+ 
++        print(f"  {len(translations)} bodies lifted in {time.time() - t0:.1f}s "
++              f"({getattr(self, 'jobs', 1)} jobs)", file=sys.stderr)
+         translations = self.finish_pending(translations)
+         stats["total_lines"] = sum(code.count("\n") for _, _, code in translations)
+ 

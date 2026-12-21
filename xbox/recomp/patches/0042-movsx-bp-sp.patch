@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Wed, 21 Oct 2026 13:58:25 -0400
+Subject: [PATCH] lifter: movsx r32, bp/sp sign-extends
+
+A conformance case for upstream's facb626 ("lifter: movsx r32, bp/sp
+sign-extends", v0.15.0), which the lifter and its pytest file now have.
+
+The register list for a 16-bit movsx source named ax/bx/cx/dx/si/di but
+not bp/sp, so `movsx eax, bp` lifted as a zero-extend: a negative 16-bit
+value read as a large positive one. MSVC keeps a 16-bit local in bp when
+it runs out of registers; Halo's .text holds 213 `movsx r32, bp`.
+
+The case movsx_bp_32 runs `movsx eax, bp` on the CPU, which upstream's
+test does not; before the fix every input with bit 15 set differs (eax
+0x00008000 for 0xFFFF8000).
+---
+ tools/conformance/cases.py | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tools/conformance/cases.py b/tools/conformance/cases.py
+index d501531..e413779 100644
+--- a/tools/conformance/cases.py
++++ b/tools/conformance/cases.py
+@@ -222,6 +222,10 @@ CASES = [
+          ["movsx eax, al"], _PAIRS),
+     Case("movsx_16_32", "sign-extend word to dword",
+          ["movsx eax, ax"], _PAIRS),
++    # bp as the source: MSVC keeps a 16-bit local in ebp when it runs out of
++    # registers. ebp is saved around it, as the native side's frame needs it.
++    Case("movsx_bp_32", "sign-extend bp to dword",
++         ["push ebp", "mov ebp, eax", "xor eax, eax", "movsx eax, bp", "pop ebp"], _PAIRS),
+     Case("movzx_8_32", "zero-extend byte to dword",
+          ["movzx eax, al"], _PAIRS),
+     # Divisor forced odd and positive: idiv raises #DE both on a zero divisor

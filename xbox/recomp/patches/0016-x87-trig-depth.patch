@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wize-logic <wizelogic@proton.me>
+Date: Wed, 14 Oct 2026 22:00:00 -0400
+Subject: [PATCH] recomp: the transcendentals keep a static stack depth
+
+Upstream (999a8c6) lifts fsin, fcos, fsincos and fptan with the hardware's range
+test: for |st0| >= 2^63 they leave st0 alone, push nothing and set C2.
+That makes the push of fptan and fsincos conditional, and the x87 locals
+pass (--x87-locals) gives up on a function whose stack depth is not
+static: three of Halo's functions went back to the memory model and
+grew by half (19 KB between them), slower too. The range test also
+writes g_fp_cc inside recomp_fp_trig_in_range, out of the pass's sight;
+here the lifted code clears C2 itself.
+
+The value helpers (recomp_x87_sin/cos/sincos/tan, v0.15.0's 66-bit pi
+reduction) take any finite argument, so the range test buys nothing: every
+argument is computed, the stack moves as for one in range, and C2 is
+cleared. A caller that tests C2 (the CRT's reduce-and-retry) goes on with
+the right value at once. fptan's push of 1.0 (a NaN for a NaN or an
+infinity) is written 1.0 + (t - t): the pass also reads a ?: on a line
+that pushes as a push that may not happen. Beyond 2^63 that differs from the hardware,
+which leaves the reduction to the caller; the conformance case
+fpu_trig_out_of_range records it.
+
+The helpers join the x87 locals pass's transparent names, and its
+"names are taken" test now looks for identifiers that start with its
+prefixes (recomp_x87_sin holds "_x87" inside).
+
+Tests: test_x87_trig_depth.py checks the four forms clear C2, branch on
+nothing and are taken by the x87 locals pass; the fpu_*_c2 cases keep their
+in-range, NaN and infinite inputs; test_lifter_x87_trig.py's emit checks
+and compiled run follow (out of range: computed, C2 clear, depth + 1).
+---
+ tools/conformance/cases.py              | 18 ++++++++----
+ tools/recomp/lifter.py                  | 37 ++++++++++++++++---------
+ tools/recomp/test_lifter_fpu_reverse.py |  9 +++---
+ tools/recomp/test_lifter_x87_trig.py    | 34 +++++++++++++----------
+ tools/recomp/test_x87_trig_depth.py     | 37 +++++++++++++++++++++++++
+ tools/recomp/x87_locals.py              |  4 ++-
+ 6 files changed, 100 insertions(+), 39 deletions(-)
+ create mode 100644 tools/recomp/test_x87_trig_depth.py
+
+diff --git a/tools/conformance/cases.py b/tools/conformance/cases.py
+index 28e46c9..87b51c5 100644
+--- a/tools/conformance/cases.py
++++ b/tools/conformance/cases.py
+@@ -719,8 +719,10 @@ _FPREM = [(100.0, 7.0), (-100.0, 7.0), (100.0, -7.0), (7.0, 100.0),
+           (-3.25, 0.5), (2.5, 2.0), (-2.5, 2.0), (5.5, 2.0), (1e10, 3.0),
+           (17.0, 3.0), (-17.0, -3.0), (0.0, 1.0), (-0.0, 1.0), (6.5, 1.0),
+           (7.5, 1.0), (-7.5, 1.0), (1e15, 0.1), (3.0, 3.0), (29.0, 4.0)]
+-_TRIG = [(0.5, 0.0), (-2.0, 0.0), (3.0, 0.0), (1e19, 0.0), (-1e300, 0.0),
+-         (float("inf"), 0.0), (float("nan"), 0.0)]
++# In range (|x| < 2^63), and NaN and the infinities. Beyond 2^63 the hardware
++# leaves st0 and sets C2; the lift computes the exact result with libm and
++# clears C2 (fpu_trig_out_of_range, listed as an expected difference).
++_TRIG = [(0.5, 0.0), (-2.0, 0.0), (3.0, 0.0), (float("inf"), 0.0), (float("nan"), 0.0)]
+ CASES += [
+     Case("fpu_fprem1_status", "fprem1 clears C2 and reports the quotient's low bits",
+          _UNORDERED_FIRST + ["fld qword ptr [eax+16]", "fld qword ptr [eax]", "fprem1",
+@@ -730,16 +732,20 @@ CASES += [
+          _UNORDERED_FIRST + ["fld qword ptr [eax+16]", "fld qword ptr [eax]", "fprem",
+                              "fnstsw ax", "sahf", "setp cl", "fstp st(1)",
+                              "and eax, 04700h", "or al, cl"], _FPREM, "fpu"),
+-    Case("fpu_fsin_c2", "fsin clears C2 in range; out of range st0 stays and C2 is set",
++    Case("fpu_trig_out_of_range", "fsin beyond 2^63: the x87 leaves st0 and sets C2, the lift computes it",
++         _UNORDERED_FIRST + ["fld qword ptr [eax]", "fsin", "fnstsw ax", "sahf",
++                             "setp cl", "and eax, 0400h", "or al, cl"],
++         [(1e19, 0.0), (-1e300, 0.0)], "fpu", tol=1e-15),
++    Case("fpu_fsin_c2", "fsin clears C2",
+          _UNORDERED_FIRST + ["fld qword ptr [eax]", "fsin", "fnstsw ax", "sahf",
+                              "setp cl", "and eax, 0400h", "or al, cl"], _TRIG, "fpu", tol=1e-15),
+-    Case("fpu_fcos_c2", "fcos reports its range in C2 the same way",
++    Case("fpu_fcos_c2", "fcos clears C2",
+          _UNORDERED_FIRST + ["fld qword ptr [eax]", "fcos", "fnstsw ax", "sahf",
+                              "setp cl", "and eax, 0400h", "or al, cl"], _TRIG, "fpu", tol=1e-15),
+-    Case("fpu_fptan_c2", "fptan pushes 1.0 only in range, and says which in C2",
++    Case("fpu_fptan_c2", "fptan pushes 1.0 (a NaN for a NaN or an infinity) and clears C2",
+          _UNORDERED_FIRST + ["fld qword ptr [eax]", "fptan", "fnstsw ax", "sahf",
+                              "setp cl", "and eax, 0400h", "or al, cl"], _TRIG, "fpu", tol=1e-15),
+-    Case("fpu_fsincos_c2", "fsincos pushes the cosine only in range",
++    Case("fpu_fsincos_c2", "fsincos pushes the cosine and clears C2",
+          _UNORDERED_FIRST + ["fld qword ptr [eax]", "fsincos", "fnstsw ax", "sahf",
+                              "setp cl", "and eax, 0400h", "or al, cl"], _TRIG, "fpu", tol=1e-15),
+     Case("fpu_fxam_sahf", "fxam's class bits reach CF, PF and ZF through sahf",
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index 7d3bc20..c4e2444 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -4024,24 +4024,35 @@ class Lifter:
+         #
+         # These are exact-enough mappings onto libm. The 80-bit intermediates of
+         # real x87 are not reproduced -- fp_stack is double -- which is the same
+-        # approximation every other op here already makes. fsin, fcos, fsincos
+-        # and fptan go through the recomp_x87_* helpers, which reduce with the
+-        # x87's 66-bit pi as the hardware does, inside the 2^63 range check.
+-        if m == "fsin":
+-            return ["if (recomp_fp_trig_in_range(fp_top())) fp_top() = recomp_x87_sin(fp_top()); /* fsin */"]
+-        if m == "fcos":
+-            return ["if (recomp_fp_trig_in_range(fp_top())) fp_top() = recomp_x87_cos(fp_top()); /* fcos */"]
++        # approximation every other op here already makes.
++        #
++        # The hardware takes |st0| < 2^63 only: then it clears C2; beyond, it
++        # leaves st0 alone (and pushes nothing), sets C2, and the caller reduces
++        # the argument (fprem against 2pi) and tries again. The recomp_x87_*
++        # helpers reduce any argument (with the x87's 66-bit pi, as the hardware
++        # does in range), so every argument is computed here, the stack moves
++        # as for one in range and C2 is cleared: a caller that tests C2 goes on
++        # with the right value. Branching on the range made the push of fptan
++        # and fsincos conditional, and a function whose stack depth is not
++        # static loses the x87 locals (--x87-locals): three of Halo's grew by
++        # half. A NaN or infinite argument gives a NaN, as the hardware's masked
++        # invalid does.
++        if m in ("fsin", "fcos"):
++            return [f"fp_top() = recomp_x87_{m[1:]}(fp_top()); g_fp_cc &= (uint16_t)~0x0400u; /* {m} */"]
+         if m == "fsincos":
+             # Replaces st0 with sin, then pushes cos. Order matters: the push
+             # must see the sine already stored.
+-            return ["if (recomp_fp_trig_in_range(fp_top())) { double _c;"
+-                    " fp_top() = recomp_x87_sincos(fp_top(), &_c); fp_push(_c); } /* fsincos */"]
++            return ["{ double _c; fp_top() = recomp_x87_sincos(fp_top(), &_c); fp_push(_c);"
++                    " g_fp_cc &= (uint16_t)~0x0400u; } /* fsincos */"]
+         if m == "fptan":
+             # st0 = tan(st0), then push 1.0. The constant push is not decoration:
+-            # callers use it as the denominator of a subsequent fdiv.
+-            # An infinite or NaN operand pushes a NaN, not 1.0.
+-            return ["if (recomp_fp_trig_in_range(fp_top())) { double _a = fp_top();"
+-                    " fp_top() = recomp_x87_tan(_a); fp_push(isfinite(_a) ? 1.0 : _a - _a); } /* fptan */"]
++            # callers use it as the denominator of a subsequent fdiv. A NaN or
++            # infinite argument pushes a NaN instead, as the hardware does:
++            # 1.0 + (t - t) is 1.0 for every finite t and NaN otherwise. (Not a
++            # ?: -- the x87 locals pass takes a conditional on a line that
++            # pushes for a push that may not happen, and gives the function up.)
++            return [f"{{ double _t = recomp_x87_tan(fp_top()); fp_top() = _t; fp_push(1.0 + (_t - _t));"
++                    f" g_fp_cc &= (uint16_t)~0x0400u; }} /* fptan */"]
+         if m == "fpatan":
+             # st1 = atan2(st1, st0), pop. Argument order is st1 over st0.
+             return [f"{{ fp_st1() = atan2(fp_st1(), fp_top()); fp_pop(); }}"
+diff --git a/tools/recomp/test_lifter_fpu_reverse.py b/tools/recomp/test_lifter_fpu_reverse.py
+index 709034a..1c1ffc2 100644
+--- a/tools/recomp/test_lifter_fpu_reverse.py
++++ b/tools/recomp/test_lifter_fpu_reverse.py
+@@ -65,8 +65,8 @@ class FpuReverseFormTest(unittest.TestCase):
+     def test_transcendentals_emit_statements_rather_than_comments(self):
+         for mnemonic, expected in (
+             ("fpatan", "atan2(fp_st1(), fp_top())"),
+-            ("fsin", "sin(fp_top())"),
+-            ("fcos", "cos(fp_top())"),
++            ("fsin", "fp_top() = recomp_x87_sin(fp_top())"),
++            ("fcos", "fp_top() = recomp_x87_cos(fp_top())"),
+             ("frndint", "recomp_frndint(fp_top(), g_fp_control_word)"),
+             ("fyl2x", "log2(fp_top())"),
+         ):
+@@ -76,8 +76,9 @@ class FpuReverseFormTest(unittest.TestCase):
+                 self.assertNotIn("/* FPU:", lifted[0])
+ 
+     def test_fptan_pushes_the_implicit_one(self):
+-        """FPTAN leaves tan(x) and then 1.0 (NaN for a non-finite x)."""
+-        self.assertIn("fp_push(isfinite(_a) ? 1.0 : _a - _a);", _lift("fptan", "", [])[0])
++        """FPTAN leaves tan(x) and then 1.0 on the stack (the NaN, for a NaN or
++        an infinity)."""
++        self.assertIn("fp_push(1.0 + (_t - _t));", _lift("fptan", "", [])[0])
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tools/recomp/test_lifter_x87_trig.py b/tools/recomp/test_lifter_x87_trig.py
+index fa3e84d..df91bf2 100644
+--- a/tools/recomp/test_lifter_x87_trig.py
++++ b/tools/recomp/test_lifter_x87_trig.py
+@@ -1,9 +1,10 @@
+ """x87 fsin/fcos/fsincos/fptan lift through the 66-bit-pi helpers.
+ 
+ The x87 reduces FSIN/FCOS/FSINCOS/FPTAN operands with a 66-bit pi, so above
+-pi/4 it returns f(x * pi / pi66), not libm's f(x). The lifts keep
+-recomp_fp_trig_in_range as the gate (C2 and an untouched st0 for
+-|x| >= 2^63) and call the recomp_x87_* value helpers inside it;
++pi/4 it returns f(x * pi / pi66), not libm's f(x). The lifts call the
++recomp_x87_* value helpers for every operand, |x| >= 2^63 included, and clear
++C2, so the stack depth is static (the x87 locals pass needs it; the hardware
++sets C2 there instead and leaves st0 for the caller to reduce);
+ tests/x87_trig checks the helpers' values against an mpmath model. Here:
+ the emitted calls, and a compiled run of the lifted CRT idiom
+ `fsin; fnstsw ax; sahf; jp reduce` plus fsincos/fptan stack depth.
+@@ -40,22 +41,25 @@ def _block(instructions):
+ 
+ 
+ class TrigEmitTest(unittest.TestCase):
+-    def test_each_op_calls_its_helper_inside_the_range_check(self):
++    def test_each_op_calls_its_helper_and_clears_c2(self):
+         for mnemonic, helper in (("fsin", "recomp_x87_sin(fp_top())"),
+                                  ("fcos", "recomp_x87_cos(fp_top())"),
+                                  ("fsincos", "recomp_x87_sincos(fp_top(), &_c)"),
+-                                 ("fptan", "recomp_x87_tan(_a)")):
++                                 ("fptan", "recomp_x87_tan(fp_top())")):
+             with self.subTest(mnemonic=mnemonic):
+                 out = _lift(mnemonic)
+-                self.assertTrue(out.startswith("if (recomp_fp_trig_in_range(fp_top()))"), out)
++                self.assertNotIn("recomp_fp_trig_in_range", out)
++                self.assertIn("g_fp_cc &= (uint16_t)~0x0400u;", out)
+                 self.assertIn(helper, out)
+                 self.assertNotIn("= sin(", out)
+                 self.assertNotIn("= tan(", out)
+                 self.assertNotIn("RECOMP_FP_PC", out)
+ 
+-    def test_fsincos_and_fptan_push_only_in_range(self):
+-        self.assertIn("fp_push(_c); }", _lift("fsincos"))
+-        self.assertIn("fp_push(isfinite(_a) ? 1.0 : _a - _a); }", _lift("fptan"))
++    def test_fsincos_and_fptan_push_unconditionally(self):
++        self.assertIn("fp_push(_c);", _lift("fsincos"))
++        self.assertIn("fp_push(1.0 + (_t - _t));", _lift("fptan"))
++        for mnemonic in ("fsincos", "fptan"):
++            self.assertNotIn("if (", _lift(mnemonic))
+ 
+ 
+ # The jp leaves the block, so it lifts to a call of sub_00000040, which
+@@ -87,9 +91,10 @@ static int run_sin(double x) {
+     return taken;
+ }
+ int main(void) {
+-    /* Out of range: C2 set, st0 kept, jp taken to the CRT's fprem1 loop. */
+-    if (!run_sin(18446744073709551616.0)) return 10;
+-    if (fp_top() != 18446744073709551616.0 || g_fp_top != 7) return 11;
++    /* Out of range: computed anyway, C2 clear, so the jp to the CRT's fprem1
++     * loop is not taken and the depth is the in-range one. */
++    if (run_sin(18446744073709551616.0)) return 10;
++    if (!isfinite(fp_top()) || fabs(fp_top()) > 1.0 || g_fp_top != 7) return 11;
+     /* 1e10: the x87's sine (model.py), not libm's -0.4875060250875107. */
+     if (run_sin(1e10)) return 12;
+     if (fabs(fp_top() - -0.48750602507627) > 1e-15) return 13;
+@@ -99,13 +104,12 @@ int main(void) {
+     /* Below pi/4: libm's value. */
+     run_sin(0.5);
+     if (fp_top() != sin(0.5)) return 15;
+-    /* fsincos: depth + 1 in range (fp_push counts down from 7), unchanged out
+-     * of range. */
++    /* fsincos: depth + 1 (fp_push counts down from 7), out of range too. */
+     g_fp_top = 0; fp_push(1e10); op_sincos();
+     if (g_fp_top != 6 || fabs(fp_top() - 0.8731196226831323) > 1e-15
+         || fabs(fp_st1() - -0.48750602507627) > 1e-15) return 16;
+     g_fp_top = 0; fp_push(1e300); op_sincos();
+-    if (g_fp_top != 7 || fp_top() != 1e300 || !(g_fp_cc & 0x0400u)) return 17;
++    if (g_fp_top != 6 || (g_fp_cc & 0x0400u)) return 17;
+     /* fptan: tan then 1.0; measured tan(1e10) on hardware. */
+     g_fp_top = 0; fp_push(1e10); op_tan();
+     if (g_fp_top != 6 || fp_top() != 1.0
+diff --git a/tools/recomp/test_x87_trig_depth.py b/tools/recomp/test_x87_trig_depth.py
+new file mode 100644
+index 0000000..bf30d7e
+--- /dev/null
++++ b/tools/recomp/test_x87_trig_depth.py
+@@ -0,0 +1,37 @@
++"""fsin, fcos, fsincos and fptan keep a static x87 stack depth.
++
++The hardware takes |st0| < 2^63 only and otherwise leaves st0 alone, pushes
++nothing and sets C2. Lifted that way, the push of fptan and fsincos is
++conditional, and the x87 locals pass (--x87-locals) gives up on a function
++whose stack depth is not static. libm reduces any argument exactly, so every
++argument is computed and C2 is cleared.
++"""
++
++import unittest
++
++from .lifter import Lifter
++from .disasm import Instruction
++
++
++class TranscendentalTest(unittest.TestCase):
++    def test_the_transcendentals_clear_c2_and_keep_a_static_depth(self):
++        for m in ("fsin", "fcos", "fsincos", "fptan"):
++            lifted = " ".join(Lifter().lift_instruction(Instruction(0x00011000, 2, m, "", "d9fe")))
++            self.assertIn("g_fp_cc &= (uint16_t)~0x0400u;", lifted, m)
++            self.assertNotIn("if (", lifted, m)  # no push or pop that may not happen
++
++    def test_the_x87_locals_pass_takes_them(self):
++        from .translator import FP_STACK_MACROS, FP_STACK_UNDEFS
++        from .x87_locals import localise_x87
++        for m in ("fsin", "fcos", "fsincos", "fptan"):
++            lifted = Lifter().lift_instruction(Instruction(0x00011000, 2, m, "", "d9fe"))
++            lines = (["void sub_00011000(void)", "{"] + FP_STACK_MACROS
++                     + ["    fp_push(MEMD(eax + 8));"] + ["    " + l for l in lifted]
++                     + ["    MEMD_SET(eax, fp_top()); fp_pop();", "    esp += 4; return;"]
++                     + FP_STACK_UNDEFS + ["}"])
++            _, why = localise_x87(lines, FP_STACK_MACROS, FP_STACK_UNDEFS, x87=True)
++            self.assertIsNone(why, m)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/recomp/x87_locals.py b/tools/recomp/x87_locals.py
+index bd3a62a..f8566ef 100644
+--- a/tools/recomp/x87_locals.py
++++ b/tools/recomp/x87_locals.py
+@@ -83,6 +83,7 @@ _TRANSPARENT = frozenset("""
+     RECOMP_BACKEDGE RECOMP_ATOMIC_CAS32 RECOMP_ATOMIC_ADD32
+     ROL8 ROL16 ROL32 ROR8 ROR16 ROR32 RC_ROT
+     recomp_fist recomp_frndint recomp_f80_load recomp_f80_store recomp_fscale recomp_fxam recomp_cvt_si32
++    recomp_x87_sin recomp_x87_cos recomp_x87_sincos recomp_x87_tan
+     memcpy memset memmove
+     fabs sqrt sin cos tan atan atan2 log log2 log10 exp exp2 ldexp frexp fmod remainder
+     floor ceil trunc rint nearbyint copysign
+@@ -553,7 +554,8 @@ def _localise(lines, macros, undefs, x87=True, regs=False):
+     text = "\n".join(lines[lo:hi])
+     if re.search(r"setjmp|longjmp", text):
+         raise _NotLocal("setjmp")
+-    if X87_LOCALS_PREFIX in text or REG_LOCALS_PREFIX in text:
++    # Identifiers that start with a prefix: recomp_x87_sin has "_x87" inside.
++    if re.search(r"\b(?:%s|%s)" % (re.escape(X87_LOCALS_PREFIX), re.escape(REG_LOCALS_PREFIX)), text):
+         raise _NotLocal("the names are taken")
+     nodes = _nodes(lines, lo, hi)
+     labels = {n.label: x for x, n in enumerate(nodes) if n.kind == "label"}
