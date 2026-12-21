@@ -67,4 +67,9 @@ if(WL_BUILD_TESTS AND NOT WL_PLATFORM STREQUAL "wii")
             add_subdirectory(tests/${m})
         endif()
     endforeach()
+    if(WL_PLATFORM STREQUAL "host")
+        # host tools (tools/*.py) and the CMake helpers over them; Python runs on the build machine,
+        # so not under the ppc-be emulator
+        add_subdirectory(tests/tools)
+    endif()
 endif()
