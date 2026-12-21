@@ -38,8 +38,15 @@ else()
 endif()
 option(WL_WERROR "Treat warnings in WiiLibs code as errors" ${WL_TOP_LEVEL})
 option(WL_BUILD_TESTS "Build the WiiLibs tests" ${WL_TOP_LEVEL})
+# xbox/: running recompiled Xbox titles on the Wii (its own README); off builds the general libraries alone
+option(WL_XBOX "Build the Xbox side (xbox/)" ON)
+# the lean build of a recompiled title (xbox/runtime/lean.h): every diagnostic off, the frame rate logged alone
+option(WL_XB_LEAN "xbox/: the lean build (the frame rate alone)" OFF)
 
 include(cmake/WiiLibs.cmake)
+if(WL_XBOX)
+    include(xbox/cmake/XboxGpuPath.cmake)
+endif()
 
 # No unwind tables on the Wii: C there never unwinds (backtraces follow the stack's back chain,
 # wl/platform/backtrace.h), and devkitPPC's GCC otherwise puts .eh_frame in every program's DOL
@@ -59,6 +66,10 @@ foreach(m IN LISTS WL_MODULES)
         add_subdirectory(wl/${m})
     endif()
 endforeach()
+# the Xbox side (xbox/CMakeLists.txt: gpu, apu, runtime, kernel and the tools built from them)
+if(WL_XBOX)
+    add_subdirectory(xbox)
+endif()
 
 if(WL_BUILD_TESTS AND NOT WL_PLATFORM STREQUAL "wii")
     include(CTest)
