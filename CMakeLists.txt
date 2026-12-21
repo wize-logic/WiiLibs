@@ -89,3 +89,8 @@ elseif(WL_BUILD_TESTS)
     include(CTest)
     add_subdirectory(tests/console)
 endif()
+# the Xbox side's tests (xbox/tests/CMakeLists.txt; the console runner's Xbox suites are
+# xbox/tests/console/console_suites.cmake, which tests/console includes)
+if(WL_XBOX AND WL_BUILD_TESTS)
+    add_subdirectory(xbox/tests)
+endif()
